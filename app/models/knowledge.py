@@ -104,7 +104,13 @@ class Document(Base, BigIntPKMixin):
 
 # ── 文档切块 ────────────────────────────────────────────
 class DocumentChunk(Base, BigIntPKMixin):
-    """文档切块(RAG 核心表)。"""
+    """文档切块(RAG 核心表)。
+
+    Wave2 起为两级结构:child(检索单元,本表主体)+ parent(上下文单元,
+    同文档内 parent_id 自引用的小节级块)。检索命中 child,上下文组装时
+    展开 parent —— 检索粒度与上下文粒度解耦。
+    parent_id IS NULL 的块视为「无父子结构的旧数据/父块自身」,行为兼容。
+    """
 
     __tablename__ = "document_chunk"
 
@@ -113,6 +119,13 @@ class DocumentChunk(Base, BigIntPKMixin):
     )
     chunk_no: Mapped[int] = mapped_column(Integer, nullable=False, comment="块序号")
     content: Mapped[str] = mapped_column(Text, nullable=False, comment="块内容")
+    #: 本块所属父块(小节级上下文块)的 ID;父块自身与旧数据为 NULL
+    parent_id: Mapped[int | None] = mapped_column(
+        BigInteger,
+        ForeignKey("document_chunk.id", ondelete="CASCADE"),
+        nullable=True,
+        comment="父块 ID(两级切块;NULL=父块或旧数据)",
+    )
     token_count: Mapped[int | None] = mapped_column(Integer, nullable=True, comment="token 数")
     # pgvector 向量列。维度与 EMBEDDING_MODEL_NAME 绑定(见 app/ai/rag/config.py),
     # 换模型必须重建全量向量。bge 系列用余弦距离(<=>)检索。
@@ -125,6 +138,16 @@ class DocumentChunk(Base, BigIntPKMixin):
     # 关联
     document: Mapped["Document"] = relationship(back_populates="chunks")
     vector_index: Mapped["VectorIndex | None"] = relationship(back_populates="chunk", uselist=False, cascade="all, delete-orphan")
+    # 子块(one-to-many:remote_side 指向本表的 FK 列 parent_id)
+    children: Mapped[list["DocumentChunk"]] = relationship(
+        back_populates="parent_chunk",
+        remote_side="DocumentChunk.parent_id",
+        cascade="all, delete-orphan",
+    )
+    # 父块(many-to-one;不加 cascade —— 删父块走数据库 FK 的 CASCADE)
+    parent_chunk: Mapped["DocumentChunk | None"] = relationship(
+        back_populates="children", remote_side="DocumentChunk.id"
+    )
 
 
 # ── 向量索引映射 ────────────────────────────────────────

@@ -14,7 +14,7 @@ import math
 import re
 from dataclasses import dataclass
 
-from sqlalchemy import text
+from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.ai.rag.cache import get_cached, set_cached
@@ -26,6 +26,7 @@ from app.ai.rag.config import (
 )
 from app.ai.rag.vector_store import vector_store
 from app.infrastructure.embedding import embed_query
+from app.models.knowledge import DocumentChunk
 
 logger = logging.getLogger(__name__)
 
@@ -48,6 +49,8 @@ class RetrievedChunk:
     content: str
     rrf_score: float
     vector_distance: float | None = None  # 向量路命中时才有
+    #: 命中块的父块 ID(两级切块;None = 旧数据或父块本身)
+    parent_id: int | None = None
 
 
 def _build_keyword_terms(query: str) -> list[str]:
@@ -170,17 +173,23 @@ async def _keyword_search(
         SELECT dc.id AS chunk_id,
                dc.content AS content,
                dc.document_id AS document_id,
+               dc.parent_id AS parent_id,
                d.file_name AS file_name,
                d.kb_id AS kb_id,
                ({" + ".join(score_expr)}) AS matched
         FROM document_chunk dc
         JOIN document d ON d.id = dc.document_id
         WHERE d.status = 4
+          AND EXISTS (SELECT 1 FROM document_chunk c2 WHERE c2.parent_id = dc.id) = FALSE
           AND ({" OR ".join(conditions)})
           {kb_filter}
         ORDER BY matched DESC, dc.id ASC
         LIMIT :top_k
     """
+    # EXISTS 排除父块:两级切块后父块有内容会命中 BM25,但父块是上下文
+    # 单元不是检索单元。用「有子块引用」而非 parent_id IS NULL 判定:
+    # 旧数据(Wave2 前)的块 parent_id 也是 NULL,但它们没有子块 ——
+    # EXISTS 判定让旧数据照常可检索,不需要回填迁移。
     result = await session.execute(text(sql), params)
     return [dict(row._mapping) for row in result.fetchall()]
 
@@ -304,16 +313,86 @@ async def _retrieve_rrf(
                 content=d["content"],
                 rrf_score=fused[cid],
                 vector_distance=d.get("distance"),
+                parent_id=d.get("parent_id"),
             )
         )
     return results
 
 
+async def expand_to_parents(
+    session: AsyncSession, chunks: list[RetrievedChunk]
+) -> list[RetrievedChunk]:
+    """Parent Expansion(蓝图 Context Assembly 第一步):命中子块 → 展开父块。
+
+    规则:
+    - 同一父块的多个子块命中,只保留**一个**(父块是上下文单元,
+      重复展开纯属浪费预算)
+    - 保留的分数取该父块下所有命中子块的**最大分**(排序用最强信号)
+    - 无 parent_id 的块(Wave2 前旧数据 / 检索预览等无父子场景)原样保留
+    - 父块内容从 DB 读;读不到(并发删除等)降级回子块内容 —— 展开是
+      增强,不是正确性前提
+    """
+    if not chunks:
+        return []
+
+    parent_ids = sorted({c.parent_id for c in chunks if c.parent_id})
+    parents_by_id: dict[int, str] = {}
+    if parent_ids:
+        rows = await session.execute(
+            select(DocumentChunk.id, DocumentChunk.content).where(
+                DocumentChunk.id.in_(parent_ids)
+            )
+        )
+        parents_by_id = {r.id: r.content for r in rows.all()}
+
+    # 按父块分组;group_key 用 chunk_id(子块本身)或父块 id
+    groups: dict[int, list[RetrievedChunk]] = {}
+    for c in chunks:
+        key = c.parent_id or c.chunk_id
+        groups.setdefault(key, []).append(c)
+
+    expanded: list[RetrievedChunk] = []
+    for key, group in groups.items():
+        best = max(group, key=lambda c: c.rrf_score)
+        if best.parent_id is None:
+            expanded.append(best)
+            continue
+        content = parents_by_id.get(best.parent_id)
+        if content is None:
+            # 父块读不到:降级用命中子块的内容(不是丢掉证据)
+            expanded.append(best)
+        else:
+            expanded.append(
+                best.__class__(
+                    chunk_id=best.chunk_id,
+                    document_id=best.document_id,
+                    kb_id=best.kb_id,
+                    file_name=best.file_name,
+                    content=content,
+                    rrf_score=best.rrf_score,
+                    vector_distance=best.vector_distance,
+                    parent_id=best.parent_id,
+                )
+            )
+    # 保持按最强信号排序(组内取最大分后,组间顺序仍按分数)
+    expanded.sort(key=lambda c: c.rrf_score, reverse=True)
+    return expanded
+
+
 def build_context_block(chunks: list[RetrievedChunk], max_chars: int) -> str:
-    """把检索结果编排成喂给 LLM 的参考资料块(带编号,便于引用标注)。"""
+    """把检索结果(建议已做 parent 展开)编排成喂给 LLM 的参考资料块。
+
+    蓝图 Context Assembly 的裁剪策略:按相关分降序填充,预算耗尽时
+    尾部**截断而非丢弃整块**(低相关的长块挤掉高相关的短块,是旧版
+    顺序遍历的缺陷);头部块(最相关证据)永远完整进上下文。
+    编号 [i] 与引用标注对应,由调用方(③ Citation 验证)使用。
+    """
+    # 相关分降序:确保预算先花在最强证据上
+    ordered = sorted(chunks, key=lambda c: c.rrf_score, reverse=True)
+
     parts: list[str] = []
     used = 0
-    for i, c in enumerate(chunks, start=1):
+    for i, c in enumerate(ordered, start=1):
         snippet = c.content
         remain = max_chars - used
         if remain <= 100:  # 剩余空间放不下有意义的内容就停

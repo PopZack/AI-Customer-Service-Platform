@@ -66,7 +66,7 @@ async def _upload_and_wait(
 
 
 async def test_上传文档会被切块并向量化(client: AsyncClient, auth_headers: dict):
-    """端到端：一个 5 小节的文档应切成多块，且每块都写入向量。"""
+    """端到端:文档应切成**两级结构**(父=小节,子=检索单元),子块全部向量化。"""
     kb_id = await _create_kb(client, auth_headers)
     doc_id = await _upload_and_wait(client, auth_headers, kb_id)
 
@@ -76,10 +76,17 @@ async def test_上传文档会被切块并向量化(client: AsyncClient, auth_he
     assert r.status_code == 200
     chunks = r.json()["data"]["items"]
 
-    # 5 个小节 → 至少 3 块(切块策略见 app/ai/rag/chunker.py)
-    assert len(chunks) >= 3, f"只切出 {len(chunks)} 块,切块策略可能失效"
-    # 所有块都必须已向量化
-    assert all(c["embedding_status"] == 1 for c in chunks), "存在未向量化的块"
+    # 两级结构:5 小节 → 5 个父块 + 各自子块
+    parents = [c for c in chunks if c["parent_id"] is None]
+    children = [c for c in chunks if c["parent_id"] is not None]
+    assert len(parents) >= 3, f"父块过少({len(parents)}),切块策略可能失效"
+    assert len(children) >= 3, f"子块过少({len(children)}),父子结构未生效"
+    # 父块 ID 集合 = 子块 parent_id 集合(引用完整性)
+    parent_ids = {c["id"] for c in parents}
+    assert {c["parent_id"] for c in children} == parent_ids
+    # 子块全部已向量化;父块不向量化(上下文单元,不参与检索)
+    assert all(c["embedding_status"] == 1 for c in children), "存在未向量子块"
+    assert all(c["embedding_status"] == 0 for c in parents)
     # 标题应作为上下文前缀保留在块里(中文文档切掉标题后语义会变模糊)
     assert any("退款" in c["content"] for c in chunks)
 

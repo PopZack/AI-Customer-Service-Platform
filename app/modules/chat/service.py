@@ -25,10 +25,11 @@ from app.ai.agent import (
     should_handoff_implicitly,
 )
 from app.ai.prompt.system import build_rag_system_prompt, get_system_prompt
+from app.ai.rag.citation import validate_citations
 from app.ai.rag.config import MAX_CONTEXT_CHARS, RETRIEVAL_TOP_K
 from app.ai.rag.query_rewrite import rewrite
 from app.ai.rag.reranker import is_relevant
-from app.ai.rag.retriever import build_context_block, retrieve
+from app.ai.rag.retriever import build_context_block, expand_to_parents, retrieve
 from app.ai.tools import ToolContext, request_handoff
 from app.common import metrics
 from app.common.exceptions.handler import AppException
@@ -188,9 +189,10 @@ class ChatService:
         # 5. 拼 prompt(RAG 预注入:常见问答题不必多花一次工具往返)
         # 先取历史:Query Rewrite(指代消解)与拼 messages 都需要它。
         # 改写只对省略式短追问生效,失败降级为原文(见 query_rewrite)。
+        # n_refs = 本次资料条数,收尾时用它校验回答里的 [n] 引用。
         history = await self._recent_history(conv.id)
         search_query, _rewritten = await rewrite(req.message, history)
-        system_prompt, pre_retrieval_empty = await self._build_system_prompt(
+        system_prompt, pre_retrieval_empty, n_refs = await self._build_system_prompt(
             search_query
         )
         messages = self._build_llm_messages(history, system_prompt)
@@ -251,9 +253,22 @@ class ChatService:
             )
             await reset(conv.id)
 
-        # 9. 把会话最新状态回传,前端据此切换 UI(显示"等待人工"/"人工接管")
+        # 9. 引用验证(Wave2):剥除编造的 [n] 编号(超界 = 模型幻觉)
+        #    作用于落库与 done 的 reply —— 流式 content 帧已推给前端,
+        #    来不及回收;但落库副本必须干净:它是下一轮对话的历史,
+        #    假引用会污染多轮上下文,也是审计留痕。流式副本的净化
+        #    依赖 prompt 约束 + warning 监控(频繁出现说明上下文超长)。
+        full_reply = "".join(reply_parts)
+        cleaned_reply = validate_citations(full_reply, n_refs)
+        if cleaned_reply != full_reply:
+            logger.warning(
+                "回答含超界引用,落库副本已净化(会话 %s,资料 %s 条)",
+                conv.id, n_refs,
+            )
+
+        # 10. 把会话最新状态回传,前端据此切换 UI(显示"等待人工"/"人工接管")
         await self.session.refresh(conv)
-        yield ChatEvent(type="done", status=conv.status, reply="".join(reply_parts))
+        yield ChatEvent(type="done", status=conv.status, reply=cleaned_reply)
 
     # ── 显式转人工(用户点按钮)──────────────────────────
 
@@ -325,7 +340,7 @@ class ChatService:
 
         return messages
 
-    async def _build_system_prompt(self, question: str) -> tuple[str, bool]:
+    async def _build_system_prompt(self, question: str) -> tuple[str, bool, int]:
         """带知识库检索的系统提示词。返回 (提示词, 本轮检索是否为空)。
 
         检索失败不致命:降级为不带资料的基础提示词,聊天仍可用
@@ -336,12 +351,15 @@ class ChatService:
         把不相关的资料拼进 prompt 只会诱导模型硬答,这正是拒答题
         曾被「检索出 6 块 → 全拼进去」击穿的根因。精排不可用时
         is_relevant 恒真(降级回纯 RRF 语义,不改变旧行为)。
+
+        返回值带资料条数 n_refs:Citation 验证需要知道合法引用编号
+        上限(模型只该引用 [1..n],后端据此剥除编造的编号)。
         """
         try:
             chunks = await retrieve(self.session, question, top_k=RETRIEVAL_TOP_K)
         except Exception:
             logger.exception("知识库检索失败,本轮降级为无资料回答")
-            return get_system_prompt(), True
+            return get_system_prompt(), True, 0
 
         relevant = [c for c in chunks if is_relevant(c.rrf_score)]
         if not relevant:
@@ -352,13 +370,18 @@ class ChatService:
                     len(chunks),
                     question[:40],
                 )
-            return get_system_prompt(), True
+            return get_system_prompt(), True, 0
 
-        context = build_context_block(relevant, MAX_CONTEXT_CHARS)
+        # Parent Expansion(Wave2):命中子块展开为父块(小节级完整语境),
+        # 同父块去重 —— 喂给模型的是整个小节,而不是孤立碎片
+        expanded = await expand_to_parents(self.session, relevant)
+        context = build_context_block(expanded, MAX_CONTEXT_CHARS)
+        n_refs = len(expanded)
         logger.info(
-            "知识库命中 %s 块(相关 %s),注入上下文 %s 字",
+            "知识库命中 %s 块(相关 %s,展开后 %s),注入上下文 %s 字",
             len(chunks),
             len(relevant),
+            len(expanded),
             len(context),
         )
-        return build_rag_system_prompt(context), False
+        return build_rag_system_prompt(context), False, n_refs

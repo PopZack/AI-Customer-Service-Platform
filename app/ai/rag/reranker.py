@@ -158,6 +158,7 @@ async def rerank(
                 content=c.content,
                 rrf_score=score,
                 vector_distance=c.vector_distance,
+                parent_id=c.parent_id,
             )
         )
     return ranked

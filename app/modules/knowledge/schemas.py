@@ -77,6 +77,8 @@ class ChunkResponse(BaseModel):
     id: int
     chunk_no: int
     content: str
+    #: 所属父块 ID(两级切块;NULL = 父块自身或旧数据)
+    parent_id: int | None = None
     embedding_status: int
     created_at: datetime
 

@@ -77,6 +77,7 @@ class PgVectorStore(VectorStore):
             SELECT dc.id AS chunk_id,
                    dc.content AS content,
                    dc.document_id AS document_id,
+                   dc.parent_id AS parent_id,
                    d.file_name AS file_name,
                    d.kb_id AS kb_id,
                    dc.embedding <=> CAST(:qv AS vector) AS distance

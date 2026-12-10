@@ -36,7 +36,7 @@ from app.ai.prompt.system import (
 )
 from app.ai.rag.cache import bump_version
 from app.ai.rag.config import MAX_CONTEXT_CHARS
-from app.ai.rag.retriever import build_context_block, retrieve
+from app.ai.rag.retriever import build_context_block, expand_to_parents, retrieve
 from app.config.settings import get_settings
 from app.infrastructure.database.session import async_session_factory
 from app.infrastructure.embedding import init_embedding
@@ -175,7 +175,10 @@ async def run(k: int, do_faithfulness: bool) -> None:
             expect = c["expect_section"]
             async with async_session_factory() as s:
                 chunks = await retrieve(s, question, kb_ids=[kb_id], top_k=k)
-            context = build_context_block(chunks, MAX_CONTEXT_CHARS)
+                # 与生产同口径:parent 展开后再拼上下文(检索命中子块,
+                # 评测的 Recall 判定仍用子块 —— 检索质量与上下文质量分开看)
+                expanded = await expand_to_parents(s, chunks)
+            context = build_context_block(expanded, MAX_CONTEXT_CHARS)
 
             recall1 = recallk = False
             if expect:

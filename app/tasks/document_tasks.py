@@ -15,7 +15,7 @@ from pathlib import Path
 from sqlalchemy import delete, select
 
 from app.ai.rag.cache import bump_version
-from app.ai.rag.chunker import split_text
+from app.ai.rag.chunker import split_text_parent_child
 from app.ai.rag.config import EMBEDDING_MODEL_NAME
 from app.ai.rag.parser import UnsupportedFileTypeError, extract_text
 from app.ai.rag.vector_store import vector_store
@@ -41,35 +41,80 @@ async def _set_status(document_id: int, status: int, error: str | None = None) -
         await session.commit()
 
 
-async def _replace_chunks(document_id: int, chunks: list[str]) -> list[int]:
-    """重建文档切块(先清后插),返回新块 ID 列表。
+async def _replace_chunks(document_id: int, text: str) -> list[int]:
+    """重建文档的两级切块(先清后插),返回**子块** ID 列表。
 
     先清后插是为了支持失败重跑 —— 否则重复索引会让同一文档的块成倍增长。
+
+    Wave2 父子结构:
+    - 父块:小节级上下文单元(parent_id=NULL,不向量化 —— 不参与检索)
+    - 子块:检索单元(parent_id 指向父块,向量化)
+    检索命中子块,上下文组装时按 parent_id 展开父块(见 retriever)。
+    返回值只含子块 ID:后续 embed 流程只对子块做。
+
+    chunk_no 按插入顺序统一计数(父块占一个号,其后是它的子块):
+    前端按序号排序时,内容顺序与原文档一致。
     """
+    parents = split_text_parent_child(text)
+    child_ids: list[int] = []
     async with async_session_factory() as session:
         await session.execute(
             delete(DocumentChunk).where(DocumentChunk.document_id == document_id)
         )
-        records = [
-            DocumentChunk(
+        seq = 0
+        for parent in parents:
+            parent_rec = DocumentChunk(
                 document_id=document_id,
-                chunk_no=idx,
-                content=content,
+                chunk_no=seq,
+                content=parent.content,
                 embedding_status=0,
             )
-            for idx, content in enumerate(chunks)
-        ]
-        session.add_all(records)
+            seq += 1
+            # flush 拿到父块 ID,子块的 parent_id 才有值可引用
+            session.add(parent_rec)
+            await session.flush()
+
+            for child_text in parent.children:
+                child_rec = DocumentChunk(
+                    document_id=document_id,
+                    chunk_no=seq,
+                    content=child_text,
+                    parent_id=parent_rec.id,
+                    embedding_status=0,
+                )
+                session.add(child_rec)
+                # flush 让子块拿到自增主键,child_ids 存的才是真 ID
+                # (add 后直接读 .id 是 None —— 之前真踩过,表现为
+                # embed 阶段「chunk_ids(N) 与 embeddings(0) 不一致」)
+                await session.flush()
+                child_ids.append(child_rec.id)
+                seq += 1
+
         await session.commit()
-        return [r.id for r in records]
+    return child_ids
 
 
-async def _embed_and_store(chunk_ids: list[int], chunks: list[str], batch: int) -> None:
-    """分批向量化并写入向量列。分批是为了控制 ONNX 推理的峰值内存。"""
-    for start in range(0, len(chunks), batch):
-        window_texts = chunks[start : start + batch]
-        window_ids = chunk_ids[start : start + batch]
-        vectors = await embed_passages(window_texts)
+async def _embed_children(document_id: int, child_ids: list[int], batch: int) -> None:
+    """把文档的子块分批向量化并写入向量列。分批控制 ONNX 峰值内存。
+
+    子块内容从 DB 读而非调用方传:切块(_replace_chunks)与向量化之间
+    内容只存在于一处(数据库),避免两个调用点各自维护一份易漂移的副本。
+    """
+    for start in range(0, len(child_ids), batch):
+        window_ids = child_ids[start : start + batch]
+        async with async_session_factory() as session:
+            rows = (
+                (
+                    await session.execute(
+                        select(DocumentChunk.id, DocumentChunk.content).where(
+                            DocumentChunk.id.in_(window_ids)
+                        )
+                    )
+                )
+                .all()
+            )
+            texts = [r.content for r in rows]
+        vectors = await embed_passages(texts)
         async with async_session_factory() as session:
             await vector_store.upsert(session, window_ids, vectors)
             await session.commit()
@@ -114,21 +159,20 @@ async def process_document(document_id: int) -> None:
                 "未能提取到任何文字。若为扫描版 PDF(图片型)需先做 OCR,当前不支持。"
             )
 
-        # ── 2. 切块 ──
+        # ── 2. 切块(两级:父块=小节上下文,子块=检索单元)──
         await _set_status(document_id, DocumentStatus.CHUNKING)
-        chunks = split_text(text)
-        if not chunks:
+        child_ids = await _replace_chunks(document_id, text)
+        if not child_ids:
             raise ValueError("切块结果为空,文件可能没有有效正文。")
-        chunk_ids = await _replace_chunks(document_id, chunks)
 
-        # ── 3. 向量化 + 写向量 ──
+        # ── 3. 向量化 + 写向量(只向量化子块)──
         await _set_status(document_id, DocumentStatus.EMBEDDING)
         batch = get_settings().EMBED_BATCH_SIZE
-        await _embed_and_store(chunk_ids, chunks, batch)
+        await _embed_children(document_id, child_ids, batch)
 
         # ── 4. 完成 ──
         await _mark_indexed(document_id, kb_id)
-        logger.info("文档 %s 索引完成,共 %s 块", document_id, len(chunks))
+        logger.info("文档 %s 索引完成,共 %s 个子块", document_id, len(child_ids))
 
     except UnsupportedFileTypeError as e:
         await _set_status(document_id, DocumentStatus.FAILED, str(e))

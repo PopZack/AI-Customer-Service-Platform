@@ -17,12 +17,14 @@
 字符数足够指导切块,不值得为此引入 tokenizer 依赖。
 """
 import re
+from dataclasses import dataclass
 
 from app.ai.rag.config import (
     CHUNK_OVERLAP_RATIO,
     CHUNK_SIZE,
     MAX_CHUNK_CHARS,
     MIN_CHUNK_SIZE,
+    PARENT_MAX_CHARS,
 )
 
 _HEADING_RE = re.compile(r"^\s{0,3}#{1,6}\s+\S")
@@ -139,6 +141,117 @@ def split_text(text: str) -> list[str]:
 
     if cur:
         # 尾块太短则并回上一块,避免产生"半句话"碎片
+        if chunks and len(cur) < MIN_CHUNK_SIZE:
+            chunks[-1] = f"{chunks[-1]}\n{cur}"
+        else:
+            chunks.append(cur)
+
+    return [c.strip() for c in chunks if c.strip()]
+
+
+# ── Parent-Child 切块(Wave2)────────────────────────────
+
+
+@dataclass
+class ParentChunk:
+    """父块:小节级上下文单元。
+
+    child 负责精准检索(小块,embedding 信号集中),parent 负责喂给
+    LLM 的完整语境(命中 child 后展开 parent,模型看到的是整个小节)。
+    检索与上下文的粒度解耦,是蓝图「小块精准检索,大块补上下文」的落地。
+    """
+
+    #: 小节标题(无标题文档为空串)
+    heading: str
+    #: 小节完整正文(标题 + 内容,child 的拼接超集)
+    content: str
+    #: 子块(检索单元)
+    children: list[str]
+
+
+def split_text_parent_child(text: str) -> list[ParentChunk]:
+    """把文档切成「父块(小节)+ 子块(检索单元)」的两级结构。
+
+    父块边界 = 标题软边界(_to_blocks 的小节);子块 = 现有贪心切块
+    在小节内部运行 —— 即:子块**永不跨小节**。这同时是行为改进:
+    旧版贪心切块允许相邻小节内容合并进同一块(同主题污染的根源之一),
+    父子结构下跨小节合并天然不存在。
+
+    无标题文档:没有小节边界,空行分段直接当父块粒度太碎(每段一块,
+    上下文单元失去意义)—— 无标题的连续段合并,直到接近 PARENT_MAX_CHARS。
+
+    空输入返回空列表。超长小节的子块沿用 _split_long 的句边界切分。
+    """
+    normalized = _normalize(text)
+    if not normalized:
+        return []
+
+    # ── 1. 无标题的连续 block 合并为一个父块(有标题的各自成块)──
+    merged: list[tuple[str, str]] = []
+    buf_heading, buf_body = "", ""
+    for heading, body in _to_blocks(normalized):
+        if not body:
+            continue
+        if heading:
+            if buf_body:
+                merged.append((buf_heading, buf_body))
+            buf_heading, buf_body = heading, body
+        else:
+            # 无标题段:并进当前缓冲;过大则收束
+            buf_body = f"{buf_body}\n{body}" if buf_body else body
+            if len(buf_body) >= PARENT_MAX_CHARS:
+                merged.append((buf_heading, buf_body))
+                buf_heading, buf_body = "", ""
+    if buf_body:
+        merged.append((buf_heading, buf_body))
+
+    # ── 2. 每个父块内切子块 ──
+    parents: list[ParentChunk] = []
+    for heading, body in merged:
+        parent_content = f"{heading}\n{body}" if heading else body
+        # 超长小节先按句边界分段(与旧 split_text 第 1 步一致),
+        # 否则父块大于 CHUNK_SIZE 时 _greedy_chunks 只能出单块
+        segments = _split_long(parent_content)
+        if len(segments) > 1 and heading:
+            segments = [
+                seg if seg.startswith(heading) else f"{heading}\n{seg}" for seg in segments
+            ]
+        children = _greedy_chunks([(heading, seg) for seg in segments])
+        parents.append(
+            ParentChunk(heading=heading, content=parent_content, children=children)
+        )
+    return parents
+
+
+def _greedy_chunks(pieces: list[tuple[str, str]]) -> list[str]:
+    """对 (标题, 片段) 列表做贪心成块 —— 旧 split_text 第 2 步的逻辑,
+    单独成函数供父子切块复用(输入已按小节切分,不会跨小节)。
+    """
+    chunks: list[str] = []
+    cur = ""
+    cur_heading: str | None = None
+
+    for heading, seg in pieces:
+        if not cur:
+            cur, cur_heading = seg, heading
+            continue
+
+        section_break = cur_heading is not None and heading != cur_heading
+        size_full = len(cur) + len(seg) + 1 > CHUNK_SIZE
+        break_here = size_full or (section_break and len(cur) >= MIN_CHUNK_SIZE)
+
+        if break_here:
+            chunks.append(cur)
+            if section_break:
+                cur = seg
+            else:
+                tail = _overlap_tail(cur)
+                cur = f"{tail}\n{seg}" if tail else seg
+            cur_heading = heading
+        else:
+            cur = f"{cur}\n{seg}"
+
+    if cur:
         if chunks and len(cur) < MIN_CHUNK_SIZE:
             chunks[-1] = f"{chunks[-1]}\n{cur}"
         else:
