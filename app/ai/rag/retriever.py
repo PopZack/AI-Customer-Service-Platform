@@ -10,6 +10,7 @@
 """
 
 import logging
+import math
 import re
 from dataclasses import dataclass
 
@@ -70,7 +71,23 @@ def _build_keyword_terms(query: str) -> list[str]:
 async def _keyword_search(
     session: AsyncSession, query: str, kb_ids: list[int] | None, limit: int
 ) -> list[dict]:
-    """关键词路:bigram ILIKE 命中计数排序。"""
+    """关键词路:bigram 词项 + BM25 打分排序(Wave1)。
+
+    从「ILIKE 命中计数」升级为 BM25 的动机:计数排序把高频 bigram(如
+    "退款",语料里 9/31 块都含)与稀有 bigram(如"退货",1/31)算同分,
+    恰好抹掉了区分力最强的信号 —— 实测标准 BM25 IDF 下"退货"的权重
+    是"退款"的 3.5 倍,而这正是"退换货流程"该压过"退款时效"的依据。
+
+    工程取舍:
+    - 仍在 SQL 内完成。df(文档频率)与语料统计各用**一次**查询
+      (VALUES 连接 / 聚合),再作为参数代入主查询打分表达式 ——
+      不用相关子查询,避免对每个候选块重算 count。
+    - tf(词频)取 bigram 在块内的出现次数:
+      (char_length(content) - char_length(replace(...))) / 词长。
+      ILIKE 只判存在;这个近似在候选规模(≤20 条)下成本可忽略。
+    - BM25 参数 k1=1.2 / b=0.75(经典默认);IDF 用标准公式(无 +1
+      平滑,df>N/2 时可为负 —— 意为"词太常见,命中反而轻微降分")。
+    """
     terms = _build_keyword_terms(query)
     if not terms:
         return []
@@ -78,11 +95,6 @@ async def _keyword_search(
     params: dict = {"top_k": limit}
     conditions = []
     score_expr = []
-    for i, t in enumerate(terms):
-        key = f"g{i}"
-        params[key] = f"%{t}%"
-        conditions.append(f"dc.content ILIKE :{key}")
-        score_expr.append(f"(CASE WHEN dc.content ILIKE :{key} THEN 1 ELSE 0 END)")
 
     kb_filter = ""
     if kb_ids:
@@ -90,6 +102,69 @@ async def _keyword_search(
         kb_filter = f"AND d.kb_id IN ({placeholders})"
         for i, kb_id in enumerate(kb_ids):
             params[f"kb{i}"] = kb_id
+
+    for i, t in enumerate(terms):
+        key = f"g{i}"
+        raw_key = f"w{i}"
+        # 同一词项两个参数:ILIKE 用 % 包裹的模式,replace/tf 用裸词
+        # (带 % 的 replace 永远匹配不上,tf 会算成 0)
+        params[key] = f"%{t}%"
+        params[raw_key] = t
+        conditions.append(f"dc.content ILIKE :{key}")
+        # tf:块内出现次数 ≈ (原长 - 替换掉该词后的长) / 词长
+        # ::float 必不可少:char_length 是 int,PG 的 int/int 是截断除法,
+        # 不转型的话整个 BM25 表达式都会按整数算(实测分数全是 0 或 2)
+        tf_expr = (
+            f"((char_length(dc.content) - char_length(replace(dc.content, :{raw_key}, '')))"
+            f"::float / NULLIF(char_length(:{raw_key}), 0))"
+        )
+        # BM25 单项:IDF * tf*(k1+1) / (k1*(1-b+b*len/avg) + tf)
+        # 类型:tf_expr 已 ::float,avglen 绑定 float 值 —— PG 的 int/int
+        # 是截断除法,任一环节落回整型整个分数都会被截成 0/1/2
+        score_expr.append(
+            f":idf{i} * ( ({tf_expr}) * (:k1 + 1) ) / "
+            f"( :k1 * (1 - :b + :b * char_length(dc.content) / :avglen) + ({tf_expr}) )"
+        )
+
+    # ── 语料统计(与主查询同口径:status=4 + kb 过滤)──
+    # df 语义是"检索范围内多少块含该词",kb 隔离时全库频率会污染本库 IDF。
+    kb_params = {k: v for k, v in params.items() if k.startswith("kb")}
+    stats_sql = f"""
+        SELECT count(*) AS total_chunks,
+               COALESCE(avg(char_length(dc.content)), 1.0) AS avg_len
+        FROM document_chunk dc
+        JOIN document d ON d.id = dc.document_id
+        WHERE d.status = 4 {kb_filter}
+    """
+    stats = (await session.execute(text(stats_sql), kb_params)).fetchone()
+    total_chunks = max(stats.total_chunks, 1)
+    avg_len = float(stats.avg_len or 1.0)
+
+    # 每个词项的 df,一次往返(VALUES 行与 chunk 连接做 count)。
+    # idx 直接内联(循环计数,非用户输入):SQLAlchemy 的 text() 对
+    # 同名绑定参数出现两次的写法会解析失败,内联规避这一坑。
+    values_rows = ", ".join(f"({i}, :p{i})" for i in range(len(terms)))
+    df_sql = f"""
+        SELECT t.idx, count(dc.id) AS df
+        FROM (VALUES {values_rows}) AS t(idx, pat)
+        LEFT JOIN document_chunk dc ON dc.content ILIKE t.pat
+        JOIN document d ON d.id = dc.document_id AND d.status = 4 {kb_filter}
+        GROUP BY t.idx
+    """
+    df_params = {f"p{i}": f"%{t}%" for i, t in enumerate(terms)}
+    df_params.update(kb_params)
+    df_rows = (await session.execute(text(df_sql), df_params)).fetchall()
+    df_by_idx = {r.idx: r.df for r in df_rows}
+
+    for i in range(len(terms)):
+        df = min(df_by_idx.get(i, 0), total_chunks)
+        # df=0:ILIKE 条件保证该项不命中任何行,IDF 值不会被用到,置 1 防除零
+        params[f"idf{i}"] = (
+            math.log((total_chunks - df + 0.5) / (df + 0.5)) if df > 0 else 1.0
+        )
+    params["k1"] = 1.2
+    params["b"] = 0.75
+    params["avglen"] = avg_len
 
     sql = f"""
         SELECT dc.id AS chunk_id,
