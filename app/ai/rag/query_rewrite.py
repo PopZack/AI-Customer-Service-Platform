@@ -102,34 +102,62 @@ async def rewrite(question: str, history: list[Any]) -> tuple[str, bool]:
     if not hist:
         return question, False
 
-    try:
-        result = await chat_non_stream(
-            [
-                {
-                    "role": "user",
-                    "content": REWRITE_PROMPT.format(history=hist, question=question),
-                }
-            ],
-            # 改写要确定性:temperature 0,小预算 —— 输出只是一个短查询
-            temperature=0.0,
-            max_tokens=128,
-        )
-    except Exception:
-        # LLM 不可用/超时/未配置:降级为原文,不改写不报错
-        logger.debug("查询改写调用失败,使用原文检索", exc_info=True)
+    # 推理型模型(GLM/Agent Plan 系)的思考 token 计入 max_tokens 且波动大
+    # (实测同一 prompt 的思考消耗 200~1000+ token):128 只能出「退款」两字,
+    # 1024 仍可能 finish=length。策略:2048 主预算 + 疑似截断时 4096 重试一次。
+    for budget in (2048, 4096):
+        try:
+            result = await chat_non_stream(
+                [
+                    {
+                        "role": "user",
+                        "content": REWRITE_PROMPT.format(history=hist, question=question),
+                    }
+                ],
+                temperature=0.0,
+                max_tokens=budget,
+            )
+        except Exception:
+            # LLM 不可用/超时/未配置:降级为原文,不改写不报错
+            logger.debug("查询改写调用失败,使用原文检索", exc_info=True)
+            return question, False
+
+        cleaned = _clean_output(result)
+        if _looks_complete(cleaned, question):
+            break
+        # 疑似截断(输出明显短于一个自然问句)→ 加大预算重试一次
+        logger.info("改写输出疑似被思考预算截断(%s 字),重试: %r", len(cleaned), cleaned)
+    else:
         return question, False
 
-    # 去掉模型可能带的引号包裹(「」、单双引号及全角变体)
-    _QUOTE_CHARS = "「」\"'‘’“”"
-    rewritten = result.strip().strip(_QUOTE_CHARS).strip()
-    # 输出不合形(空、过长、带解释腔)都按未改写处理 —— 宁可退回原文,
-    # 也不要把一段“解释文本”当查询送去检索
-    if not rewritten or len(rewritten) > 2 * len(question) + 20 or "\n" in rewritten:
-        logger.info("改写输出不合形,退回原文: %r", rewritten[:60])
-        return question, False
-
-    if rewritten == question.strip():
+    rewritten = cleaned
+    # 标点/空白差异不算改写(「发票怎么开?」→「发票怎么开?」只是全角化):
+    # 检索对这点差异不敏感,不值得为它付出一次改写的延迟与计数语义变化
+    if _normalize_punct(rewritten) == _normalize_punct(question.strip()):
         return question, False
 
     logger.info("查询改写: %r → %r", question, rewritten)
     return rewritten, True
+
+
+def _clean_output(result: str) -> str:
+    """去掉模型可能带的引号包裹(「」、单双引号及全角变体)与空白。"""
+    _QUOTE_CHARS = "「」\"'‘’“”"
+    return result.strip().strip(_QUOTE_CHARS).strip()
+
+
+def _looks_complete(text: str, question: str) -> bool:
+    """改写输出是否像一个完整的独立查询。
+
+    不合形的判定:空 / 超长(带解释腔) / 多行 / **短于 4 个字符** ——
+    最后一条是截断信号:思考预算被吞后正文常只剩一个词(「退款」),
+    拿它去检索等于检索一个模糊关键词,不如退回原文。
+    """
+    if not text or len(text) > 2 * len(question) + 20 or "\n" in text:
+        return False
+    return len(text) >= 4
+
+
+def _normalize_punct(s: str) -> str:
+    """抹掉中英文标点与空白差异,只比内容。"""
+    return "".join(ch for ch in s if ch.isalnum())
