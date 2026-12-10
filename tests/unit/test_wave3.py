@@ -8,7 +8,6 @@ import logging
 
 from app.ai.rag.trace import summarize, trace_answer, trace_retrieval
 
-
 # ── Trace 输出契约 ─────────────────────────────────────
 
 
@@ -46,18 +45,14 @@ def test_回答trace_有资料零引用告警(caplog):
     """n_refs>0 但回答零引用 → WARNING(抽查 faithfulness 的优先对象)。"""
     with caplog.at_level(logging.WARNING, logger="app.ai.rag.trace"):
         trace_answer(conversation_id=7, answer="普通回答没有引用", n_refs=5)
-    warn = next(
-        r for r in caplog.records if "rag_no_citation" in r.getMessage()
-    )
+    warn = next(r for r in caplog.records if "rag_no_citation" in r.getMessage())
     assert warn.levelno == logging.WARNING
 
 
 def test_块摘要():
     from types import SimpleNamespace
 
-    chunks = [
-        SimpleNamespace(chunk_id=i, rrf_score=0.9 - i * 0.1) for i in range(10)
-    ]
+    chunks = [SimpleNamespace(chunk_id=i, rrf_score=0.9 - i * 0.1) for i in range(10)]
     s = summarize(chunks)
     # 最多 8 个,格式 chunk_id:分数
     assert s.count(",") == 7

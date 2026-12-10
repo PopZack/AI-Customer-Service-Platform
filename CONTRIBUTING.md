@@ -15,7 +15,7 @@ cp .env.example .env          # LLM key 可不配，聊天接口会返回 503（
 
 # 3. 启动 + 验证
 uv run uvicorn app.main:app --reload
-uv run pytest                 # 83 个测试；单元测试不需要任何外部服务
+uv run pytest                 # 124 个测试；单元测试不需要任何外部服务
 uv run ruff check .           # 必须全绿
 ```
 

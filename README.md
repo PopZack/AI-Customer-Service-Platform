@@ -1,6 +1,6 @@
-# 🤖 企业 AI 客服平台
+# 🤖 企业级 RAG
 
-> AI 自动解决客户问题，解决不了无缝交给人工。一套 **模块化单体** 架构，22 个阶段从骨架到生产。
+> AI 自动解决客户问题，解决不了无缝交给人工。一套 **模块化单体** 架构，22 个阶段从骨架到生产，RAG 检索链路（改写 → 混合召回 → 精排 → 父块展开 → 引用验证）与知识治理（权限 / 版本 / Trace）全链路落地。
 
 [![Python](https://img.shields.io/badge/python-3.11%2B-blue)](https://www.python.org/)
 [![FastAPI](https://img.shields.io/badge/FastAPI-0.110%2B-green)](https://fastapi.tiangolo.com/)
@@ -10,7 +10,7 @@
 [![CI](https://github.com/PopZack/AI-Customer-Service-Platform/actions/workflows/ci.yml/badge.svg)](https://github.com/PopZack/AI-Customer-Service-Platform/actions/workflows/ci.yml)
 [![License](https://img.shields.io/badge/License-Apache--2.0-orange)](./LICENSE)
 
-`🧪 83 tests` · `🎯 RAG Recall@1 95%` · `🐳 ghcr.io 镜像` · `📋 22 阶段路线全完成`
+`🧪 124 tests` · `🎯 RAG Recall@1 95% · MRR 0.975 · 拒答噪声 0/4` · `🐳 ghcr.io 镜像` · `📋 22 阶段 + RAG 深化三波`
 
 ![AI 对话 —— 流式输出与引用标注](docs/screenshots/chat-dark.png)
 
@@ -47,7 +47,7 @@
 
 ## ✨ 功能亮点
 
-### 已实现（Phase 9-22，全部完成）
+### 已实现（Phase 9-22 全部完成 + RAG 深化三波）
 
 | 能力 | 说明 | 阶段 |
 |---|---|---|
@@ -59,15 +59,18 @@
 | 📚 RAG 知识库 | 文档上传解析切块 / 本地 embedding / pgvector 入库 / 混合检索 / 带引用回答 | Phase 14 |
 | 🛠️ Agent + Tool | 5 个工具的 function calling：检索 / 查工单 / 建单 / 转人工 / 查用户资料 | Phase 15 |
 | 👥 AI + 人工协同 | 会话状态机（AI→等待人工→人工接管→结束）/ 显式+隐式转人工 / 工单闭环 | Phase 16 |
-| 📝 测试与工程化 | 83 个测试（21 单元 + 62 集成，真实 PG/Redis/embedding）/ 生产 Dockerfile / GitHub Actions | Phase 18 |
+| 📝 测试与工程化 | 124 个测试（59 单元 + 65 集成，真实 PG/Redis/embedding/精排模型）/ 生产 Dockerfile / GitHub Actions | Phase 18 |
 | 🐳 Docker + CI/CD | 全栈 compose 编排 + Nginx 反代（SSE 调优）/ 镜像自动发布 ghcr.io | Phase 19 |
 | 📊 监控（精简版） | 零依赖进程内计数器 + Prometheus 格式 `/metrics`；检索缓存（带数据版本失效）；LLM fallback | Phase 20 |
-| 🧪 RAG 评测 | 24 条评测集，Recall@1 95% / Recall@3 100% / faithfulness 96%（LLM 裁判） | Phase 21 |
+| 🧪 RAG 评测 | 24 条评测集 + 检索层独立评测（Recall/MRR/NDCG/拒答噪声），全程基线留痕 | Phase 21 |
+| 🔍 RAG 深化 · Wave1 | **Cross-Encoder 精排**（拒答噪声 4/4→0）+ **BM25 打分**（IDF 区分度 9:1）+ **Query Rewrite**（多轮指代消解） | RAG 深化 |
+| 🧩 RAG 深化 · Wave2 | **Parent-Child 两级切块**（小块精检、大块进上下文）+ 上下文按相关分降序组装 + **引用后端验证**（剥除编造编号） | RAG 深化 |
+| 🛡️ RAG 深化 · Wave3 | **KB 权限过滤**（未授权内容不进模型上下文）+ **文档版本**（同名幂等/旧版降级）+ **检索 Trace**（失败归因） | RAG 深化 |
 
 ### 规划中
 
-核心路线图（Phase 9-22）已全部完成（Phase 17 消息队列按精简决策跳过）。
-后续可扩展方向：多知识库权限隔离、OCR 支持（扫描版 PDF）、对象存储、完整监控接入。
+核心路线图（Phase 9-22）与 RAG 深化三波均已落地（Phase 17 消息队列按精简决策跳过）。
+后续可扩展方向：OCR 支持（扫描版 PDF）、对象存储、多租户 RBAC 细化、Shadow Index（新旧索引对比灰度）。
 
 > 收尾采用**精简路线**：**Phase 17 消息队列跳过**（文档解析与 embedding 改用 FastAPI BackgroundTasks，本项目无高并发场景），Phase 18-22 按精简版收尾。
 
@@ -120,15 +123,27 @@ SSE 端点不能用 FastAPI 依赖注入的 DB session——`EventSourceResponse
 > ⚠️ 前端注意：`/api/v1/chat` 是 **POST**，而浏览器的 `EventSource` 只支持 GET。
 > 所以演示页用 `fetch` + `ReadableStream` 手工解析 SSE 帧（见 `static/index.html`）。
 
-### RAG 的两个关键取舍
+### RAG 的关键取舍
 
 **1. 向量库用 pgvector，不用 Milvus。**
 
 复用已在跑的 PostgreSQL，向量与业务数据**同库同事务**——上传文档时「切块入库 + 向量入库」是一个原子操作，不会出现跨库双写的脏状态。代价是放弃了 Milvus 的分布式能力，但本项目单机规模远没到那个量级，换来的是零新增容器、零一致性维护。
 
-**2. 关键词检索用 bigram，不用 `tsvector`。**
+**2. 关键词检索用 bigram 词项 + BM25 打分，不用 `tsvector`。**
 
-PostgreSQL 的全文检索**没有中文分词器**（需要 zhparser 扩展，官方镜像里没有），`tsvector` 对中文基本不可用。这里用**字符二元组匹配**：把查询切成 bigram，统计命中数排序，配合 `pg_trgm` 的 GIN 索引加速。对客服场景的短查询足够鲁棒，且完全在 SQL 内完成。
+PostgreSQL 的全文检索**没有中文分词器**（需要 zhparser 扩展，官方镜像里没有），`tsvector` 对中文基本不可用。这里把查询切成字符二元组做词项，但打分用**标准 BM25**（IDF + 长度归一，k1=1.2/b=0.75，全部在 SQL 内完成）：计数排序会把高频词（"退款"，语料 9/31 块含）与稀有词（"退货"，1/31）算同分，恰好抹掉区分力最强的信号——实测 IDF 后者是前者的 3.5 倍权重。踩坑记录：PG 的 int/int 是截断除法，BM25 表达式不显式 `::float` 的话分数全是整数。
+
+**3. 精排用本地 Cross-Encoder，不用厂商 rerank API。**
+
+`bge-reranker-v2-m3-int8`（约 570MB）走 fastembed 进程内推理，与 embedding 同款基建（lifespan 预热、失败降级、线程池跑 ONNX）。原始 logit 区分度极强（相关对 ≈ +3，不相关对 ≈ -11），归一化**不用候选内 min-max**（那会把不相关查询的 top1 也拉到 1.0、抹掉信号）而是固定 sigmoid——分数获得跨查询可比的绝对语义，0.5 恰为相关/不相关分界。这个绝对语义直接接进了拒答判定：检索到但都不相关的块，按空处理（隐式转人工计数照常累计）。
+
+**4. 切块用 Parent-Child 两级结构，检索单元与上下文单元解耦。**
+
+小块（CHUNK_SIZE=480 内）负责精准检索，embedding 信号集中；命中后**展开为父块**（小节级）喂给 LLM——模型看到的是完整小节而不是孤立碎片。子块永不跨小节（旧版实测有块把"退款条件"和"会员权益"挤在一起）。上下文组装按相关分**降序填充**：最相关证据永远完整，预算耗尽才截断尾部。faithfulness 从 88% 提到 96% 主要归功于此——模型看到完整小节后，资料外补全显著减少。
+
+**5. 权限过滤在检索之前，不在生成之后。**
+
+知识库分公开/私有；`allowed_kb_ids(user)` 算出检索白名单，三个检索入口（预注入、`search_knowledge` 工具、检索预览）全部在检索前过滤——**未授权内容从一开始就不进入候选**，更不会进入模型上下文。模型借工具检索同样受 ACL 约束，无法越权读到私有库。
 
 ---
 
@@ -169,12 +184,13 @@ PostgreSQL 的全文检索**没有中文分词器**（需要 zhparser 扩展，�
 | 数据库 | PostgreSQL（Docker） | 16-alpine |
 | ORM | SQLAlchemy async + Alembic | asyncpg / psycopg2 |
 | 缓存/异步 | Redis（Docker） | 7-alpine |
-| 认证 | bcrypt + PyJWT | 双 token + 黑名单 |
+| 认证 | bcrypt + PyJWT | 双 token + 黑名单 + RBAC 角色 |
 | **LLM** | **openai SDK + sse-starlette** | **OpenAI 兼容接口** |
 | **向量库** | **pgvector**（PostgreSQL 扩展，非独立服务） | **0.8.0，512 维** |
 | **Embedding** | **fastembed**（进程内 ONNX 推理，无需外部服务 / API key） | **BAAI/bge-small-zh-v1.5** |
+| **精排** | **fastembed TextCrossEncoder**（本地 ONNX） | **BAAI/bge-reranker-v2-m3-int8** |
 | 文档解析 | pymupdf（PDF）+ python-docx（DOCX） | Phase 14 |
-| 测试 | pytest + pytest-asyncio（真实 PG / Redis，仅 mock LLM） | 83 个用例 |
+| 测试 | pytest + pytest-asyncio（真实 PG / Redis / embedding / 精排，仅 mock LLM） | 124 个用例 |
 | 代码规范 | ruff（check 已全绿） | 0.16+ |
 | CI | GitHub Actions（lint / test / build / release 四 job） | — |
 | 部署 | Docker Compose（开发态）+ prod 叠加文件（全栈） | Phase 19 |
@@ -224,9 +240,10 @@ uv run alembic upgrade head
 uv run uvicorn app.main:app --reload
 ```
 
-首次启动会下载 embedding 模型（`BAAI/bge-small-zh-v1.5`，约 90MB），缓存在
-`%LOCALAPPDATA%/fastembed_cache`（Windows）或 `~/.cache/fastembed_cache`。
-下载失败不影响启动，只是向量检索降级为纯关键词检索。
+首次启动会下载两个本地模型（缓存于 `%LOCALAPPDATA%/fastembed_cache`（Windows）
+或 `~/.cache/fastembed_cache`）：
+- embedding：`BAAI/bge-small-zh-v1.5`，约 90MB —— 下载失败则向量检索降级为纯关键词
+- 精排：`BAAI/bge-reranker-v2-m3-int8`，约 570MB —— 下载失败则排序退回 RRF（召回不受影响）
 
 访问：
 - **演示页**：<http://localhost:8000/static/index.html>（知识库 / 带引用对话 / 检索预览 / **工单客服台**）
@@ -267,16 +284,16 @@ docker build -t pgvector/pgvector:pg16 docker/pgvector/
 uv run pytest
 ```
 
-**83 个测试**（21 单元 + 62 集成），分两层：
+**124 个测试**（59 单元 + 65 集成），分两层：
 
 | 层 | 位置 | 依赖 | 说明 |
 |---|---|---|---|
-| 单元 | `tests/unit/` | 无 | Agent 循环（假 LLM 驱动脚本化的工具调用增量）、配置层密钥守卫 |
-| 集成 | `tests/integration/` | PostgreSQL + Redis + embedding 模型 | 认证链路、RAG 全链路、聊天 SSE、转人工与工单、横向越权（IDOR） |
+| 单元 | `tests/unit/` | 无 | Agent 循环、精排融合/降级契约、Query Rewrite 触发与降级、切块结构、引用验证、trace 输出契约、配置层密钥守卫 |
+| 集成 | `tests/integration/` | PostgreSQL + Redis + embedding + 精排模型 | 认证链路、RAG 全链路、聊天 SSE、转人工与工单、横向越权（IDOR）、ACL 三视角、文档版本语义 |
 
 集成测试的几个刻意设计：
 
-- **真实 PostgreSQL / Redis / embedding，只 mock LLM。** embedding 是本地纯函数，
+- **真实 PostgreSQL / Redis / embedding / 精排，只 mock LLM。** embedding 是本地纯函数，
   真跑才能验出"切块 → 向量化 → 检索"是否真的可用；mock 掉它会让 RAG 测试退化成
   "永远命中"的假测试。LLM 是唯一必须 mock 的（要联网、要花钱、结果不确定）。
 - **工具是真实执行的。** 聊天测试里模型输出由假客户端顶替，但它发出的
@@ -284,9 +301,11 @@ uv run pytest
   "模型调工具 → 工具真检索 → 结果回填 → 模型作答"都在覆盖内。
 - **测试库是独立数据库**（`<开发库名>_test`，每次会话重建），不是 schema。
   检索层有手写 SQL，用 schema 会踩 search_path 解析的坑。
-- 每个用例结束 `TRUNCATE` 所有表**并清理 Redis 里 `chat:*` 的计数键** ——
+- 每个用例结束 `TRUNCATE` 业务表**并清理 Redis 里 `chat:*` 的计数键** ——
   后者是隐式转人工的计数器，而 `RESTART IDENTITY` 会让下一条用例复用会话 ID，
   不清就会"莫名其妙提前转人工"。这个坑真踩过。
+- **角色表是种子数据不参与 TRUNCATE**：角色（customer/agent）由夹具幂等播种，
+  清掉它会让 ACL 相关用例连环失败（测试间状态污染的又一形态）。
 
 > 单元测试不依赖任何外部服务，可以直接 `uv run pytest tests/unit` 秒级跑完。
 
@@ -351,10 +370,11 @@ docker compose -f docker-compose.yml -f docker-compose.prod.yml \
 > 处理失败自动重试一次。入队收敛到唯一入口 `enqueue_document()`，
 > 将来换 procrastinate / Redis Stream 只改这一个函数体。
 >
-> ⚠️ **第 16 阶段的权限取舍**：工单的指派/回复采用**基于数据归属的最小门槛**
-> （认领即接管、已指派者才能回复），**未启用角色权限校验**。
-> 设计文档定义了 `ticket:view` / `ticket:edit` 权限码，但角色与权限数据尚未播种，
-> 此时强校验会让所有人 403。等权限体系落地后再收紧。
+> ⚠️ **第 16 阶段的权限取舍 → 已于 RAG 深化 Wave3 收口**：工单台原本采用
+> **基于数据归属的最小门槛**（认领即接管、已指派者才能回复），任何注册用户
+> 都能看到全部工单。现已加 **agent 角色门槛**（403 拒绝非客服）——
+> 角色数据已由迁移播种，`customer`（注册默认）/ `agent`（授予制）两级
+> 同时服务工单台与私有知识库的检索授权。
 >
 > ✅ **Phase 18 已解决**：`uv run ruff check .` 从 57 条存量错误收敛到**全绿**；
 > schemas 已全部迁到 Pydantic V2 的 `model_config = ConfigDict(...)`（V1 的
@@ -416,40 +436,53 @@ data: {"type":"done","status":1}              ← 附带会话最新状态
 
 回答会基于知识库检索结果，并在正文里标注引用编号（如 `退款一般 3 到 5 个工作日到账[1]`）。
 
-### RAG 评测（Phase 21）
+### RAG 评测（Phase 21 + RAG 深化）
 
-`evals/` 内置 24 条评测集（20 知识题 + 4 拒答题）与评测脚本，语料索引、检索、生成全部走生产同款代码：
+`evals/` 内置 24 条评测集（20 知识题 + 4 拒答题）与两套评测脚本，语料索引、检索、生成全部走生产同款代码：
 
 ```bash
-uv run python evals/run_eval.py          # 完整评测(需要 LLM key)
+uv run python evals/recall_eval.py        # 检索层专用(无 LLM 依赖,秒级):Recall/MRR/NDCG/拒答噪声
+uv run python evals/run_eval.py           # 端到端(检索+生成+faithfulness,需要 LLM key)
 uv run python evals/run_eval.py --skip-faithfulness   # 只测检索
 ```
 
-首轮结果（模型 ark-code-latest / bge-small-zh-v1.5）：
+改动任何检索参数后先跑 `recall_eval.py`（无 LLM 依赖，秒级回归）；
+`evals/baselines/` 留存每一波改进前后的完整指标对比。
+
+当前结果（GLM-5.3 / bge-small-zh-v1.5 + bge-reranker-v2-m3-int8 / 父子切块）：
 
 | 指标 | 结果 | 说明 |
 |---|---|---|
-| Recall@1 | **95%**（19/20） | 唯一漏检是两节语义相近（退款时效 vs 退换货流程）被挤到第 2 位 |
-| Recall@3 | **100%** | |
-| 拒答正确率 | 4/4 | 知识库外的问题不编造，明确说不知道并引导 |
-| faithfulness | **96%**（23/24） | LLM 裁判；唯一"编造"是模型在资料外补了一句常识建议（检查垃圾邮件文件夹）—— 提示词收紧的方向 |
+| Recall@1 | **95%**（19/20） | 唯一未排首位是两节语义相近（退款时效 vs 退换货流程），rerank 语义上判前者更相关——标注歧义而非排序缺陷 |
+| Recall@6 / MRR / NDCG@6 | 100% / **0.975** / **0.982** | 检索层专用指标 |
+| 拒答噪声 | **0/4** | 库外问题检索层直接判空（精排相关性过滤）；基线是 4/4 全拼进 prompt 靠提示词兜底 |
+| 拒答正确率 | 4/4 | 不编造，明确说不知道并引导 |
+| faithfulness | **92% ~ 96%** | LLM 裁判（同模型两轮 96%/92%，裁判本身有波动）；Parent 展开前基线 88% |
 
-> ⚠️ 两点局限：① faithfulness 用同一个 LLM 当裁判有自我偏好，但它能稳定抓住"编造资料外信息"这类最危险的失败；② Agent Plan 模型非流式调用**偶发空输出**（疑似推理预算被吞），评测脚本已做"空输出 → 加大预算重试"，生产流式路径未观察到此问题。
+> ⚠️ 两点局限：① faithfulness 用同一个 LLM 当裁判有自我偏好，但它能稳定抓住"编造资料外信息"这类最危险的失败；② 推理型模型（GLM/Agent Plan 系）非流式调用**偶发空输出**（思考 token 计入 max_tokens 且消耗波动 200~1000+），改写与评测脚本均已做"疑似截断 → 加大预算重试"。
 
-### Knowledge — 知识库与 RAG（Phase 14）
+### Knowledge — 知识库与 RAG（Phase 14 + RAG 深化）
 
 | 方法 | 端点 | 说明 |
 |---|---|---|
-| POST | `/api/v1/knowledge-bases` | 创建知识库 |
-| GET | `/api/v1/knowledge-bases` | 知识库列表 |
-| POST | `/api/v1/knowledge-bases/{kb_id}/documents` | 上传文档（multipart），立即返回并异步索引 |
+| POST | `/api/v1/knowledge-bases` | 创建知识库（`visibility`: 0 公开 / 1 私有——私有库仅创建者与客服可检索） |
+| GET | `/api/v1/knowledge-bases` | 知识库列表（按当前用户可见性过滤） |
+| POST | `/api/v1/knowledge-bases/{kb_id}/documents` | 上传文档（multipart），立即返回并异步索引；同名同内容幂等，同名新内容=版本升级 |
 | GET | `/api/v1/knowledge-bases/{kb_id}/documents` | 文档列表 |
 | GET | `/api/v1/knowledge-bases/{kb_id}/documents/{doc_id}` | 文档详情（含索引状态与失败原因） |
-| GET | `/api/v1/knowledge-bases/{kb_id}/documents/{doc_id}/chunks` | 查看切块结果 |
+| GET | `/api/v1/knowledge-bases/{kb_id}/documents/{doc_id}/chunks` | 查看切块结果（含 parent_id 两级结构） |
 | DELETE | `/api/v1/knowledge-bases/{kb_id}/documents/{doc_id}` | 删除文档及其切块与向量 |
-| POST | `/api/v1/knowledge-bases/{kb_id}/search` | 检索预览：直接看混合检索命中了哪些块 |
+| POST | `/api/v1/knowledge-bases/{kb_id}/search` | 检索预览：直接看混合检索+精排命中了哪些块 |
 
 支持 PDF / DOCX / MD / TXT，单文件上限 20MB。
+
+**文档版本语义**（同名上传的两种结局）：
+
+```
+同内容(SHA-256 相同) → 幂等返回既有文档,不重做索引(未变化的文档零成本)
+新内容 → 旧版本 is_current=False(块保留供追溯,不再被检索)
+         新文档走完整索引;检索层只查当前版本 —— 旧政策不进上下文
+```
 
 **文档索引状态**（对应 `document.status`，前端轮询详情接口即可看到进度）：
 
@@ -458,7 +491,15 @@ uv run python evals/run_eval.py --skip-faithfulness   # 只测检索
                                     任意一步失败 → 5 失败（原因写入 error_reason）
 ```
 
-**检索预览**是调试切块参数最有用的接口——不经过 LLM，直接返回命中的块与 RRF 分数：
+**检索链路**（一次 `/search` 或聊天预注入背后发生的事）：
+
+```
+Query Rewrite(短追问指代消解) → 向量+BM25 两路召回 → RRF 粗排(top20)
+→ Cross-Encoder 精排(融合分 0~1,带绝对相关语义) → 相关性过滤(不相关按空)
+→ Parent 展开(命中子块→小节级父块) → 按相关分降序填入预算
+```
+
+**检索预览**是调试切块参数最有用的接口——不经过 LLM，直接返回命中的块与融合分：
 
 ```json
 // POST /api/v1/knowledge-bases/1/search
@@ -479,7 +520,10 @@ uv run python evals/run_eval.py --skip-faithfulness   # 只测检索
 }
 ```
 
-### Tickets — 工单与人工协同（Phase 16）
+### Tickets — 工单与人工协同（Phase 16 + Wave3 权限门槛）
+
+> 🛡️ 工单台所有接口要求 **agent（客服）角色**，非客服返回 403。
+> 角色由迁移播种；注册默认 `customer`，授予 `agent` 是管理动作（无自助入口）。
 
 | 方法 | 端点 | 说明 |
 |---|---|---|
@@ -545,12 +589,17 @@ AI-Customer-Service-Platform/
 │   ├── ai/                     # 🤖 AI 能力层（独立于业务模块）
 │   │   ├── router/             # AI Router（意图识别）
 │   │   ├── agent/              # ✅ Agent 循环 + 转人工判定（handoff.py）
-│   │   ├── rag/                # ✅ 检索增强生成
-│   │   │   ├── config.py       #   模型名/维度/切块/检索参数（写死的常量）
+│   │   ├── rag/                # ✅ 检索增强生成（RAG 深化主战场）
+│   │   │   ├── config.py       #   模型名/维度/切块/检索/精排参数（写死的常量）
 │   │   │   ├── parser.py       #   PDF/DOCX/MD/TXT 文本抽取
-│   │   │   ├── chunker.py      #   标题软边界 + 重叠切块
+│   │   │   ├── chunker.py      #   Parent-Child 两级切块（父=小节上下文,子=检索单元）
 │   │   │   ├── vector_store.py #   VectorStore 抽象 + pgvector 实现
-│   │   │   └── retriever.py    #   向量 + 关键词混合检索（RRF 融合）
+│   │   │   ├── retriever.py    #   混合检索(BM25+向量) + RRF + 精排 + 父块展开
+│   │   │   ├── reranker.py     #   ✅ Cross-Encoder 精排（本地 ONNX,失败降级）
+│   │   │   ├── query_rewrite.py#   ✅ 多轮指代消解（短追问→独立查询）
+│   │   │   ├── citation.py     #   ✅ 引用后端验证（剥除编造的 [n]）
+│   │   │   ├── cache.py        #   检索缓存（数据版本失效）
+│   │   │   └── trace.py        #   ✅ 检索链路留痕（失败归因）
 │   │   ├── memory/             # 对话记忆
 │   │   ├── prompt/             # Prompt 模板（system.py，含 RAG 提示词）
 │   │   ├── llm/                # LLM 客户端（预留）
@@ -567,7 +616,7 @@ AI-Customer-Service-Platform/
 │   │   ├── exceptions/         # 统一异常 + 全局 handler
 │   │   ├── response/           # ResponseBase[T] 统一响应格式
 │   │   ├── middleware/         # RequestID + RateLimit
-│   │   ├── security/           # password / jwt / token_blacklist
+│   │   ├── security/           # password / jwt / token_blacklist / ✅ acl(KB 权限)
 │   │   ├── logging/            # 日志配置
 │   │   ├── repository/         # BaseRepository[T]
 │   │   └── utils/
@@ -584,7 +633,10 @@ AI-Customer-Service-Platform/
 │   ├── conftest.py             #   测试环境准备（切测试库、放开限流、关 SQL 回显）
 │   ├── unit/                   #   单元测试：Agent 循环、配置守卫（不需要外部服务）
 │   └── integration/            #   集成测试：真实 PG / Redis / embedding
-├── evals/                      # ✅ RAG 评测：语料 + 24 条用例 + 脚本（Recall/faithfulness）
+├── evals/                      # ✅ RAG 评测：语料 + 24 条用例 + 双脚本
+│   ├── recall_eval.py          #   检索层专用(Recall/MRR/NDCG/拒答噪声,无 LLM)
+│   ├── run_eval.py             #   端到端(检索+生成+faithfulness)
+│   └── baselines/              #   ✅ 每波改进前后的指标留痕(评估闭环)
 ├── .github/workflows/ci.yml    # ✅ CI：lint / test / build / release
 ├── Dockerfile                  # ✅ 生产镜像（多阶段、非 root、healthcheck）
 ├── .dockerignore
@@ -628,6 +680,9 @@ AI-Customer-Service-Platform/
 | 20 | V12 日志 / 监控 / Tracing | 📊 | ✅ 精简为 /metrics + 结构化日志 |
 | 21 | V13 AI Evaluation | 🧪 | ✅ 24 条评测集 |
 | 22 | V14 生产级优化 | 🚀 | ✅ 精简完成 |
+| R1 | RAG 深化 · Wave1 检索质量 | 🔍 | ✅ 精排 + BM25 + Query Rewrite（拒答噪声 4/4→0） |
+| R2 | RAG 深化 · Wave2 上下文质量 | 🧩 | ✅ Parent-Child 切块 + 引用验证（faithfulness 88%→96%） |
+| R3 | RAG 深化 · Wave3 知识治理 | 🛡️ | ✅ KB 权限 + 文档版本 + 检索 Trace |
 
 ---
 
