@@ -26,6 +26,7 @@ from app.ai.agent import (
 )
 from app.ai.prompt.system import build_rag_system_prompt, get_system_prompt
 from app.ai.rag.config import MAX_CONTEXT_CHARS, RETRIEVAL_TOP_K
+from app.ai.rag.query_rewrite import rewrite
 from app.ai.rag.reranker import is_relevant
 from app.ai.rag.retriever import build_context_block, retrieve
 from app.ai.tools import ToolContext, request_handoff
@@ -185,10 +186,14 @@ class ChatService:
             raise AppException(503, "LLM 未配置,无法进行 AI 聊天", http_status=503)
 
         # 5. 拼 prompt(RAG 预注入:常见问答题不必多花一次工具往返)
+        # 先取历史:Query Rewrite(指代消解)与拼 messages 都需要它。
+        # 改写只对省略式短追问生效,失败降级为原文(见 query_rewrite)。
+        history = await self._recent_history(conv.id)
+        search_query, _rewritten = await rewrite(req.message, history)
         system_prompt, pre_retrieval_empty = await self._build_system_prompt(
-            req.message
+            search_query
         )
-        messages = await self._build_llm_messages(conv.id, system_prompt)
+        messages = self._build_llm_messages(history, system_prompt)
 
         # 6. 记录本轮预检索结果,驱动隐式转人工计数
         await record_retrieval_result(conv.id, empty=pre_retrieval_empty)
@@ -295,20 +300,21 @@ class ChatService:
 
     # ── 内部:构建 LLM messages ────────────────────────────
 
-    async def _build_llm_messages(
-        self, conversation_id: int, system_prompt: str
-    ) -> list[dict[str, Any]]:
-        """构建发送给 LLM 的 messages 列表。
-
-        system_prompt 由调用方拼好传入(其中已含 RAG 预注入的参考资料),
-        这样「检索」与「拼 messages」两个职责分开,便于单测。
-        """
+    async def _recent_history(self, conversation_id: int) -> list[Any]:
+        """最近 N 条历史消息(ORM 对象)。Query Rewrite 与拼 messages 共用。"""
         settings = get_settings()
         history = await self.msg_repo.list_by_conversation(conversation_id)
+        return history[-settings.LLM_MAX_CONTEXT_MESSAGES :]
 
-        # 截取最近 N 条
-        history = history[-settings.LLM_MAX_CONTEXT_MESSAGES :]
+    def _build_llm_messages(
+        self, history: list[Any], system_prompt: str
+    ) -> list[dict[str, Any]]:
+        """历史消息 + 拼好的 system prompt → LLM messages 列表。
 
+        history 传 ORM 消息对象列表(来自 _recent_history)——取数与拼装
+        分开,便于单测;system_prompt 由调用方拼好传入(其中已含 RAG
+        预注入的参考资料),「检索」与「拼 messages」两个职责也分开。
+        """
         messages: list[dict[str, Any]] = [{"role": "system", "content": system_prompt}]
 
         for msg in history:
