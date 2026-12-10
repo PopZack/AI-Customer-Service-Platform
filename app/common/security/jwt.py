@@ -5,6 +5,7 @@
 - access token:type="access"(短寿,stateless,不查黑名单)
 - refresh token:type="refresh" + jti(UUID4),可吊销(走 Redis 黑名单)
 """
+
 import uuid
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -32,7 +33,11 @@ def create_access_token(
         编码后的 JWT 字符串(eyJhbGci...)
     """
     settings = get_settings()
-    minutes = expires_minutes if expires_minutes is not None else settings.ACCESS_TOKEN_EXPIRE_MINUTES
+    minutes = (
+        expires_minutes
+        if expires_minutes is not None
+        else settings.ACCESS_TOKEN_EXPIRE_MINUTES
+    )
     now = datetime.now(UTC)
     payload: dict[str, Any] = {
         "sub": str(subject),  # JWT 规范要求 sub 是字符串
@@ -56,6 +61,11 @@ def decode_access_token(token: str) -> dict[str, Any]:
     Raises:
         AppException(401, "token 已过期"): token 过期
         AppException(401, "token 无效"): 签名错/格式错/未通过校验
+        AppException(401, "token 类型错误"): type != "access" 的 token 冒充 access
+
+    注意:必须校验 type claim。refresh token 与 access 同密钥同算法签发,
+    若不区分类型,7 天寿命的 refresh 可以直接当 access 用,而且登出吊销
+    (只针对 refresh 的 jti)对它完全不生效 —— access 校验不查黑名单。
     """
     settings = get_settings()
     try:
@@ -64,11 +74,13 @@ def decode_access_token(token: str) -> dict[str, Any]:
             settings.JWT_SECRET,
             algorithms=[settings.JWT_ALGORITHM],
         )
-        return payload
     except ExpiredSignatureError:
         raise AppException(401, "token 已过期")
     except InvalidTokenError:
         raise AppException(401, "token 无效")
+    if payload.get("type") != "access":
+        raise AppException(401, "token 类型错误")
+    return payload
 
 
 def create_refresh_token(
@@ -90,7 +102,9 @@ def create_refresh_token(
         (token, jti) 元组;jti 用于黑名单索引
     """
     settings = get_settings()
-    days = expires_days if expires_days is not None else settings.REFRESH_TOKEN_EXPIRE_DAYS
+    days = (
+        expires_days if expires_days is not None else settings.REFRESH_TOKEN_EXPIRE_DAYS
+    )
     now = datetime.now(UTC)
     jti = uuid.uuid4().hex
     payload: dict[str, Any] = {
@@ -101,7 +115,9 @@ def create_refresh_token(
         "iat": now,
         "exp": now + timedelta(days=days),
     }
-    return jwt.encode(payload, settings.JWT_SECRET, algorithm=settings.JWT_ALGORITHM), jti
+    return jwt.encode(
+        payload, settings.JWT_SECRET, algorithm=settings.JWT_ALGORITHM
+    ), jti
 
 
 def decode_refresh_token(token: str) -> dict[str, Any]:

@@ -8,6 +8,7 @@
 注意:SSE 场景下,DB session 生命周期必须由调用方管理(EventSourceResponse 返回后
 FastAPI 依赖注入会关闭 session,但 AI 回复需要在流式结束后保存)。
 """
+
 import logging
 from collections.abc import AsyncGenerator
 from dataclasses import dataclass
@@ -31,7 +32,7 @@ from app.common import metrics
 from app.common.exceptions.handler import AppException
 from app.config.settings import get_settings
 from app.infrastructure.llm import is_llm_available
-from app.models.conversation import ConversationStatus
+from app.models.conversation import Conversation, ConversationStatus
 from app.models.user_system import User
 from app.modules.chat.repository.chat_repository import (
     ConversationRepository,
@@ -98,30 +99,51 @@ class ChatService:
         )
         return ConversationResponse.from_model(conv)
 
-    async def list_conversations(self, user_id: int | None) -> list[ConversationResponse]:
+    async def list_conversations(
+        self, user_id: int | None
+    ) -> list[ConversationResponse]:
         """查询用户的会话列表(按创建时间倒序)。"""
         convs = await self.conv_repo.list_by_user(user_id) if user_id else []
         convs_sorted = sorted(convs, key=lambda c: c.created_at, reverse=True)
         return [ConversationResponse.from_model(c) for c in convs_sorted]
 
-    async def get_conversation(self, conversation_id: int) -> ConversationResponse:
-        """查询会话详情。"""
-        conv = await self.conv_repo.get_by_id(conversation_id)
-        if conv is None:
-            raise AppException(404, "会话不存在")
+    async def get_conversation(
+        self, conversation_id: int, user_id: int | None
+    ) -> ConversationResponse:
+        """查询会话详情(校验归属)。"""
+        conv = await self._require_own_conversation(conversation_id, user_id)
         return ConversationResponse.from_model(conv)
 
-    async def list_messages(self, conversation_id: int) -> list[MessageResponse]:
-        """查询会话的消息列表(按时间升序)。"""
-        conv = await self.conv_repo.get_by_id(conversation_id)
-        if conv is None:
-            raise AppException(404, "会话不存在")
+    async def list_messages(
+        self, conversation_id: int, user_id: int | None
+    ) -> list[MessageResponse]:
+        """查询会话的消息列表(按时间升序,校验归属)。"""
+        await self._require_own_conversation(conversation_id, user_id)
         msgs = await self.msg_repo.list_by_conversation(conversation_id)
         return [MessageResponse.model_validate(m) for m in msgs]
 
+    async def _require_own_conversation(
+        self, conversation_id: int, user_id: int | None
+    ) -> Conversation:
+        """取会话并校验归属,不属于该用户时 404。
+
+        详情/消息/聊天/转人工等所有按 ID 访问的入口都必须走这里:
+        列表接口按 user 过滤,但这些 ID 入口此前是裸查 —— 任何登录用户
+        可以枚举 conversation_id 读写别人的会话(IDOR)。user_id is None
+        表示匿名会话(归属不是任何人),任何登录用户都不该操作它。
+
+        返回 404 而不是 403:不向探测者确认"该 ID 存在但属于别人"。
+        """
+        conv = await self.conv_repo.get_by_id(conversation_id)
+        if conv is None or conv.user_id is None or conv.user_id != user_id:
+            raise AppException(404, "会话不存在")
+        return conv
+
     # ── AI 聊天 ──────────────────────────────────────────
 
-    async def chat(self, user_id: int | None, req: ChatRequest) -> AsyncGenerator[ChatEvent, None]:
+    async def chat(
+        self, user_id: int | None, req: ChatRequest
+    ) -> AsyncGenerator[ChatEvent, None]:
         """AI 聊天(SSE 流式 generator)。
 
         链路:校验会话 → 保存用户消息 → 检查会话状态 → 拼 prompt(含 RAG 预注入)
@@ -135,10 +157,8 @@ class ChatService:
         """
         metrics.inc("chat_requests_total")
 
-        # 1. 校验会话
-        conv = await self.conv_repo.get_by_id(req.conversation_id)
-        if conv is None:
-            raise AppException(404, "会话不存在")
+        # 1. 校验会话(含归属:不能往别人的会话里发消息)
+        conv = await self._require_own_conversation(req.conversation_id, user_id)
 
         # 2. 保存用户消息
         await self.msg_repo.create(
@@ -164,7 +184,9 @@ class ChatService:
             raise AppException(503, "LLM 未配置,无法进行 AI 聊天", http_status=503)
 
         # 5. 拼 prompt(RAG 预注入:常见问答题不必多花一次工具往返)
-        system_prompt, pre_retrieval_empty = await self._build_system_prompt(req.message)
+        system_prompt, pre_retrieval_empty = await self._build_system_prompt(
+            req.message
+        )
         messages = await self._build_llm_messages(conv.id, system_prompt)
 
         # 6. 记录本轮预检索结果,驱动隐式转人工计数
@@ -180,7 +202,9 @@ class ChatService:
                 reply_parts.append(ev.content)
                 yield ChatEvent(type="content", content=ev.content)
             elif ev.type == "tool_start":
-                yield ChatEvent(type="tool_start", tool=ev.tool, content=_tool_label(ev.tool))
+                yield ChatEvent(
+                    type="tool_start", tool=ev.tool, content=_tool_label(ev.tool)
+                )
             elif ev.type == "tool_end":
                 # 工具侧发现的空检索也要计入隐式判定
                 if ev.retrieval_empty:
@@ -201,7 +225,10 @@ class ChatService:
                 content="已为您转接人工客服,请稍候。",
             )
             await reset(conv.id)
-        elif conv.status not in ConversationStatus.HUMAN_SIDE and await should_handoff_implicitly(conv.id):
+        elif (
+            conv.status not in ConversationStatus.HUMAN_SIDE
+            and await should_handoff_implicitly(conv.id)
+        ):
             metrics.inc("chat_handoffs_total", reason="implicit_empty_retrieval")
             result = await request_handoff(
                 ToolContext(session=self.session, conversation_id=conv.id, user=user),
@@ -224,19 +251,20 @@ class ChatService:
 
     # ── 显式转人工(用户点按钮)──────────────────────────
 
-    async def handoff(self, user_id: int | None, conversation_id: int, reason: str = "") -> dict:
+    async def handoff(
+        self, user_id: int | None, conversation_id: int, reason: str = ""
+    ) -> dict:
         """显式转人工:用户主动点「转人工」按钮。
 
         与隐式判定共用 request_handoff,保证落库形态一致。
         """
-        conv = await self.conv_repo.get_by_id(conversation_id)
-        if conv is None:
-            raise AppException(404, "会话不存在")
+        conv = await self._require_own_conversation(conversation_id, user_id)
 
         user = await self.session.get(User, user_id) if user_id else None
         result = await request_handoff(
             ToolContext(session=self.session, conversation_id=conv.id, user=user),
-            reason=reason.strip() or f"用户 {user.username if user else '匿名'} 主动请求人工客服",
+            reason=reason.strip()
+            or f"用户 {user.username if user else '匿名'} 主动请求人工客服",
         )
         metrics.inc("chat_handoffs_total", reason="explicit_button")
         if not result.ok:
@@ -251,11 +279,11 @@ class ChatService:
             "ticket_id": result.ticket_created,
         }
 
-    async def get_handoff_signal(self, conversation_id: int) -> dict:
+    async def get_handoff_signal(
+        self, conversation_id: int, user_id: int | None
+    ) -> dict:
         """当前会话的转人工相关状态(前端展示/调试用)。"""
-        conv = await self.conv_repo.get_by_id(conversation_id)
-        if conv is None:
-            raise AppException(404, "会话不存在")
+        conv = await self._require_own_conversation(conversation_id, user_id)
         return {
             "conversation_id": conv.id,
             "status": conv.status,

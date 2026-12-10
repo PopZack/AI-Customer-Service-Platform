@@ -83,4 +83,13 @@ EXPOSE 8000
 HEALTHCHECK --interval=30s --timeout=5s --start-period=60s --retries=3 \
     CMD python -c "import urllib.request as u, sys; sys.exit(0 if u.urlopen('http://127.0.0.1:8000/health', timeout=3).status == 200 else 1)"
 
-CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]
+# ⚠️ 必须开 --proxy-headers 并信任网段：
+#   流量经 nginx 反代后,uvicorn 看到的 client 是 nginx 容器 IP。不开的话,
+#   限流按 request.client.host 分桶 = 全体用户共享同一个 IP 桶
+#   (登录 5 次/分钟变成全站 5 次/分钟,正常用户直接被 429)。
+#   FORWARDED_ALLOW_IPS 指向 compose 网段(nginx 所在),uvicorn 才会采信
+#   X-Forwarded-For 里的真实客户端 IP。
+#   * 是不可接受的:那会信任任何直连 8000 端口者伪造的 XFF 头,
+#   而限流正是要防伪造。
+CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", \
+     "--proxy-headers", "--forwarded-allow-ips=172.16.0.0/12"]

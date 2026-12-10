@@ -11,6 +11,7 @@ SSE 端点注意事项:
 
 依赖注入统一用 Annotated 形式(与 knowledge 路由一致),避免 ruff 的 B008。
 """
+
 import json
 from dataclasses import asdict
 from typing import Annotated
@@ -60,11 +61,15 @@ async def list_conversations(db: DbSession, current_user: CurrentUser):
     return success(await service.list_conversations(current_user.id))
 
 
-@conversations_router.get("/{conversation_id}", response_model=ResponseBase[ConversationResponse])
-async def get_conversation(conversation_id: int, db: DbSession, current_user: CurrentUser):
+@conversations_router.get(
+    "/{conversation_id}", response_model=ResponseBase[ConversationResponse]
+)
+async def get_conversation(
+    conversation_id: int, db: DbSession, current_user: CurrentUser
+):
     """查询会话详情(含状态机状态)。"""
     service = ChatService(db)
-    return success(await service.get_conversation(conversation_id))
+    return success(await service.get_conversation(conversation_id, current_user.id))
 
 
 @conversations_router.get(
@@ -73,7 +78,7 @@ async def get_conversation(conversation_id: int, db: DbSession, current_user: Cu
 async def list_messages(conversation_id: int, db: DbSession, current_user: CurrentUser):
     """查询会话的消息列表。"""
     service = ChatService(db)
-    items = await service.list_messages(conversation_id)
+    items = await service.list_messages(conversation_id, current_user.id)
     return success(MessageListResponse(items=items))
 
 
@@ -102,10 +107,12 @@ async def handoff_conversation(
 @conversations_router.get(
     "/{conversation_id}/handoff-signal", response_model=ResponseBase[dict]
 )
-async def get_handoff_signal(conversation_id: int, db: DbSession, current_user: CurrentUser):
+async def get_handoff_signal(
+    conversation_id: int, db: DbSession, current_user: CurrentUser
+):
     """查看转人工判定信号(连续空检索次数 / 阈值),用于调试与前端展示。"""
     service = ChatService(db)
-    return success(await service.get_handoff_signal(conversation_id))
+    return success(await service.get_handoff_signal(conversation_id, current_user.id))
 
 
 # ── AI 聊天 router(挂 /chat 前缀) ───────────────────────
@@ -129,10 +136,12 @@ async def chat(req: ChatRequest, db: DbSession, current_user: CurrentUser):
         - error        {message}       — 流式中途出错
         - done         {status}        — 流结束,附带会话最新状态
     """
-    # 先确认会话存在且是否需要 AI 作答 —— 顺序很重要:
+    # 先确认会话存在、属于当前用户、且是否需要 AI 作答 —— 顺序很重要:
     # 已转人工的会话,AI 本就不该回答,此时报"LLM 未配置"是错的;
     # 而且这条分支不经过 LLM,不该被 LLM 可用性拦住。
-    conv = await ChatService(db).get_conversation(req.conversation_id)
+    # 归属校验在这里(请求 session)先做一道,流内 ChatService 会再做一道
+    # (SSE 的独立 session)—— 两道是同一规则,防的是流式入口被绕过。
+    conv = await ChatService(db).get_conversation(req.conversation_id, current_user.id)
     if conv.status not in ConversationStatus.HUMAN_SIDE and not is_llm_available():
         raise AppException(503, "LLM 未配置,无法进行 AI 聊天", http_status=503)
 
@@ -169,7 +178,10 @@ async def chat(req: ChatRequest, db: DbSession, current_user: CurrentUser):
             except Exception as e:  # noqa: BLE001 —— 必须转成 SSE error 事件,不能中断流
                 has_error = True
                 error_payload = {"type": "error", "message": str(e)}
-                yield {"event": "chat", "data": json.dumps(error_payload, ensure_ascii=False)}
+                yield {
+                    "event": "chat",
+                    "data": json.dumps(error_payload, ensure_ascii=False),
+                }
 
             # 流式结束后保存 AI 回复(出错时不保存,避免存半句话)
             if not has_error and full_reply.strip():

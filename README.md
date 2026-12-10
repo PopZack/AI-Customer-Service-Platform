@@ -10,7 +10,7 @@
 [![CI](https://github.com/PopZack/AI-Customer-Service-Platform/actions/workflows/ci.yml/badge.svg)](https://github.com/PopZack/AI-Customer-Service-Platform/actions/workflows/ci.yml)
 [![License](https://img.shields.io/badge/License-Apache--2.0-orange)](./LICENSE)
 
-`🧪 77 tests` · `🎯 RAG Recall@1 95%` · `🐳 ghcr.io 镜像` · `📋 22 阶段路线全完成`
+`🧪 83 tests` · `🎯 RAG Recall@1 95%` · `🐳 ghcr.io 镜像` · `📋 22 阶段路线全完成`
 
 ![AI 对话 —— 流式输出与引用标注](docs/screenshots/chat-dark.png)
 
@@ -59,7 +59,7 @@
 | 📚 RAG 知识库 | 文档上传解析切块 / 本地 embedding / pgvector 入库 / 混合检索 / 带引用回答 | Phase 14 |
 | 🛠️ Agent + Tool | 5 个工具的 function calling：检索 / 查工单 / 建单 / 转人工 / 查用户资料 | Phase 15 |
 | 👥 AI + 人工协同 | 会话状态机（AI→等待人工→人工接管→结束）/ 显式+隐式转人工 / 工单闭环 | Phase 16 |
-| 📝 测试与工程化 | 77 个测试（21 单元 + 56 集成，真实 PG/Redis/embedding）/ 生产 Dockerfile / GitHub Actions | Phase 18 |
+| 📝 测试与工程化 | 83 个测试（21 单元 + 62 集成，真实 PG/Redis/embedding）/ 生产 Dockerfile / GitHub Actions | Phase 18 |
 | 🐳 Docker + CI/CD | 全栈 compose 编排 + Nginx 反代（SSE 调优）/ 镜像自动发布 ghcr.io | Phase 19 |
 | 📊 监控（精简版） | 零依赖进程内计数器 + Prometheus 格式 `/metrics`；检索缓存（带数据版本失效）；LLM fallback | Phase 20 |
 | 🧪 RAG 评测 | 24 条评测集，Recall@1 95% / Recall@3 100% / faithfulness 96%（LLM 裁判） | Phase 21 |
@@ -174,7 +174,7 @@ PostgreSQL 的全文检索**没有中文分词器**（需要 zhparser 扩展，�
 | **向量库** | **pgvector**（PostgreSQL 扩展，非独立服务） | **0.8.0，512 维** |
 | **Embedding** | **fastembed**（进程内 ONNX 推理，无需外部服务 / API key） | **BAAI/bge-small-zh-v1.5** |
 | 文档解析 | pymupdf（PDF）+ python-docx（DOCX） | Phase 14 |
-| 测试 | pytest + pytest-asyncio（真实 PG / Redis，仅 mock LLM） | 67 个用例 |
+| 测试 | pytest + pytest-asyncio（真实 PG / Redis，仅 mock LLM） | 83 个用例 |
 | 代码规范 | ruff（check 已全绿） | 0.16+ |
 | CI | GitHub Actions（lint / test / build / release 四 job） | — |
 | 部署 | Docker Compose（开发态）+ prod 叠加文件（全栈） | Phase 19 |
@@ -267,12 +267,12 @@ docker build -t pgvector/pgvector:pg16 docker/pgvector/
 uv run pytest
 ```
 
-**77 个测试**（21 单元 + 56 集成），分两层：
+**83 个测试**（21 单元 + 62 集成），分两层：
 
 | 层 | 位置 | 依赖 | 说明 |
 |---|---|---|---|
 | 单元 | `tests/unit/` | 无 | Agent 循环（假 LLM 驱动脚本化的工具调用增量）、配置层密钥守卫 |
-| 集成 | `tests/integration/` | PostgreSQL + Redis + embedding 模型 | 认证链路、RAG 全链路、聊天 SSE、转人工与工单 |
+| 集成 | `tests/integration/` | PostgreSQL + Redis + embedding 模型 | 认证链路、RAG 全链路、聊天 SSE、转人工与工单、横向越权（IDOR） |
 
 集成测试的几个刻意设计：
 
