@@ -214,3 +214,128 @@ async def test_检索预览的top_k参数(client: AsyncClient, auth_headers: dic
     )
     assert r.status_code == 200
     assert len(r.json()["data"]["hits"]) <= top_k
+
+
+# ── Wave3:文档版本语义 / KB 权限 ─────────────────────────
+
+
+async def test_重复上传同内容幂等不重索引(client: AsyncClient, auth_headers: dict):
+    """同 KB 同名同内容 → 返回既有文档,状态直接是已索引,无新文档。"""
+    kb_id = await _create_kb(client, auth_headers)
+    doc_id = await _upload_and_wait(client, auth_headers, kb_id)
+
+    # 再传一次一模一样的文件
+    r = await client.post(
+        f"/api/v1/knowledge-bases/{kb_id}/documents",
+        headers=auth_headers,
+        files={"file": ("售后政策.md", DOC.encode("utf-8"), "text/markdown")},
+    )
+    assert r.status_code == 200
+    assert r.json()["data"]["id"] == doc_id, "同内容应幂等返回旧文档"
+    assert r.json()["data"]["status"] == 4, "幂等返回的是已索引状态"
+
+    docs = (
+        await client.get(f"/api/v1/knowledge-bases/{kb_id}/documents", headers=auth_headers)
+    ).json()["data"]["items"]
+    assert len(docs) == 1, "不该出现第二个文档记录"
+
+
+async def test_同名新内容替换版本_旧版不再被检索(
+    client: AsyncClient, auth_headers: dict
+):
+    """同名上传新内容 → 旧版本降级,检索只命中新内容(旧政策不进上下文)。"""
+    kb_id = await _create_kb(client, auth_headers)
+    await _upload_and_wait(client, auth_headers, kb_id)
+
+    # 新版政策:退款时效改为 10 天(与旧版 3~5 天区分开)
+    NEW_DOC = DOC.replace("3 到 5 个工作日", "10 个工作日整")
+    r = await client.post(
+        f"/api/v1/knowledge-bases/{kb_id}/documents",
+        headers=auth_headers,
+        files={"file": ("售后政策.md", NEW_DOC.encode("utf-8"), "text/markdown")},
+    )
+    assert r.status_code == 200
+    new_id = r.json()["data"]["id"]
+    assert new_id != 0
+
+    # 等新版本索引完成
+    for _ in range(60):
+        r = await client.get(
+            f"/api/v1/knowledge-bases/{kb_id}/documents/{new_id}", headers=auth_headers
+        )
+        doc = r.json()["data"]
+        if doc["status"] in (4, 5):
+            break
+        await asyncio.sleep(0.3)
+    assert doc["status"] == 4, f"新版本索引失败: {doc.get('error_reason')}"
+
+    # 检索"退款时效":应命中新版(10 个工作日),不再返回旧版(3 到 5)
+    hits = (
+        await client.post(
+            f"/api/v1/knowledge-bases/{kb_id}/search",
+            json={"query": "退款多久到账", "top_k": 5},
+            headers=auth_headers,
+        )
+    ).json()["data"]["hits"]
+    contents = "".join(h["content"] for h in hits)
+    assert "10 个工作日" in contents, "新版本内容应可检索"
+    assert "3 到 5" not in contents, "旧版本内容不该再被检索到"
+
+
+async def test_私有知识库对普通用户不可检索(
+    client: AsyncClient, auth_headers: dict, agent_headers: dict
+):
+    """Wave3 ACL:私有库内容不进入普通用户的检索结果;客服可见。"""
+    # 普通用户建私有库并上传
+    r = await client.post(
+        "/api/v1/knowledge-bases",
+        json={"name": "内部资料", "visibility": 1},
+        headers=auth_headers,
+    )
+    assert r.status_code == 200
+    kb_id = r.json()["data"]["id"]
+
+    await _upload_and_wait(client, auth_headers, kb_id, name="售后政策.md", content=DOC)
+
+    # 普通用户(创建者)能检索到自己的私有库
+    hits = (
+        await client.post(
+            "/api/v1/knowledge-bases/search" if False else f"/api/v1/knowledge-bases/{kb_id}/search",
+            json={"query": "退款", "top_k": 5},
+            headers=auth_headers,
+        )
+    ).json()["data"]["hits"]
+    assert hits, "创建者应能检索自己的私有库"
+
+    # 另一个普通用户:看不到这个库(列表),检索不到内容
+    import uuid as _uuid
+
+    other = f"u{_uuid.uuid4().hex[:10]}"
+    await client.post("/api/v1/auth/register", json={"username": other, "password": "test123456"})
+    other_token = (
+        await client.post(
+            "/api/v1/auth/login", json={"username": other, "password": "test123456"}
+        )
+    ).json()["data"]["access_token"]
+    other_headers = {"Authorization": f"Bearer {other_token}"}
+
+    r = await client.get("/api/v1/knowledge-bases", headers=other_headers)
+    ids = [kb["id"] for kb in r.json()["data"]["items"]]
+    assert kb_id not in ids, "私有库不该出现在其他用户的列表里"
+
+    # 直接按 kb_id 检索:404(不泄露存在性)
+    r = await client.post(
+        f"/api/v1/knowledge-bases/{kb_id}/search",
+        json={"query": "退款", "top_k": 5},
+        headers=other_headers,
+    )
+    assert r.status_code == 404
+
+    # 客服(agent)可以检索私有库 —— 工作需要内部资料
+    r = await client.post(
+        f"/api/v1/knowledge-bases/{kb_id}/search",
+        json={"query": "退款", "top_k": 5},
+        headers=agent_headers,
+    )
+    assert r.status_code == 200
+    assert r.json()["data"]["hits"], "客服应能检索私有库"

@@ -7,6 +7,7 @@
 - app.common.security.token_blacklist:refresh token Redis 黑名单
 - app.common.exceptions.handler.AppException:统一业务异常
 """
+import logging
 from datetime import UTC, datetime
 
 from redis.asyncio import Redis
@@ -29,6 +30,8 @@ from app.modules.auth.schemas import (
 )
 from app.modules.user.repository.user_repository import UserRepository
 
+logger = logging.getLogger(__name__)
+
 
 class AuthService:
     """认证业务服务。"""
@@ -45,6 +48,9 @@ class AuthService:
         - 用户名已存在抛 AppException(400)
         - 密码用 bcrypt 哈希
         - 默认 status=1 启用,tenant_id 为 None(后续绑租户)
+        - 默认绑 customer 角色(Wave3):角色数据已由迁移播种,
+          注册即关联 —— 不做的话新用户在 ACL 层永远没有角色,
+          is_agent / 权限判定全部失效
         """
         existing = await self.user_repo.get_by_username(req.username)
         if existing is not None:
@@ -56,8 +62,29 @@ class AuthService:
             password_hash=hashed,
             status=1,
         )
-        # 新建用户无角色
-        return self._to_user_info(user, roles=[])
+        role_codes = await self._assign_default_role(user)
+        return self._to_user_info(user, roles=role_codes)
+
+    async def _assign_default_role(self, user: User) -> list[str]:
+        """给新用户绑 customer 角色。角色缺失(异常环境)不致命:
+        用户照常注册,只是没有角色 —— 权限层按"无角色=普通权限"处理。"""
+        from sqlalchemy import select
+
+        from app.models.user_system import Role, user_role
+
+        role = (
+            (await self.session.execute(select(Role).where(Role.code == "customer")))
+            .scalars()
+            .first()
+        )
+        if role is None:
+            logger.warning("customer 角色不存在(迁移未播种?),新用户 %s 暂无角色", user.id)
+            return []
+        await self.session.execute(
+            user_role.insert().values(user_id=user.id, role_id=role.id)
+        )
+        await self.session.commit()
+        return [role.code]
 
     async def login(self, req: LoginRequest) -> TokenResponse:
         """登录并签发 access + refresh token。

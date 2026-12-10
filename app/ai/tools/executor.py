@@ -42,6 +42,9 @@ class ToolContext:
     session: AsyncSession
     conversation_id: int
     user: User | None = None
+    #: 检索范围(ACL,Wave3):None = 全库;列表 = 白名单。
+    #: search_knowledge 受此约束 —— 模型无法借工具越权读到私有库
+    kb_scope: list[int] | None = None
 
 
 @dataclass
@@ -96,7 +99,7 @@ async def _search_knowledge(ctx: ToolContext, args: dict[str, Any]) -> ToolResul
         top_k = RETRIEVAL_TOP_K
     top_k = max(1, min(top_k, 20))
 
-    chunks = await retrieve(ctx.session, query, top_k=top_k)
+    chunks = await retrieve(ctx.session, query, kb_ids=ctx.kb_scope, top_k=top_k)
     # 精排相关性过滤与预注入同款:检到了但都不相关 = 按空处理,
     # 让模型明确「没检索到」而不是拿着无关资料硬答。
     relevant = [c for c in chunks if is_relevant(c.rrf_score)]

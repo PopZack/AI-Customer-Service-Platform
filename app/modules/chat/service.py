@@ -30,9 +30,11 @@ from app.ai.rag.config import MAX_CONTEXT_CHARS, RETRIEVAL_TOP_K
 from app.ai.rag.query_rewrite import rewrite
 from app.ai.rag.reranker import is_relevant
 from app.ai.rag.retriever import build_context_block, expand_to_parents, retrieve
+from app.ai.rag.trace import trace_answer, trace_retrieval
 from app.ai.tools import ToolContext, request_handoff
 from app.common import metrics
 from app.common.exceptions.handler import AppException
+from app.common.security.acl import allowed_kb_ids
 from app.config.settings import get_settings
 from app.infrastructure.llm import is_llm_available
 from app.models.conversation import Conversation, ConversationStatus
@@ -190,19 +192,22 @@ class ChatService:
         # 先取历史:Query Rewrite(指代消解)与拼 messages 都需要它。
         # 改写只对省略式短追问生效,失败降级为原文(见 query_rewrite)。
         # n_refs = 本次资料条数,收尾时用它校验回答里的 [n] 引用。
+        user = await self.session.get(User, user_id) if user_id else None
+        # ACL(Wave3 红线):权限过滤发生在检索之前 —— 未授权 KB 的
+        # 内容从一开始就不进入检索候选,而不是检索后再筛
+        kb_scope = await allowed_kb_ids(self.session, user)
         history = await self._recent_history(conv.id)
         search_query, _rewritten = await rewrite(req.message, history)
         system_prompt, pre_retrieval_empty, n_refs = await self._build_system_prompt(
-            search_query
+            search_query, kb_scope, conversation_id=conv.id, rewritten=_rewritten
         )
         messages = self._build_llm_messages(history, system_prompt)
 
         # 6. 记录本轮预检索结果,驱动隐式转人工计数
         await record_retrieval_result(conv.id, empty=pre_retrieval_empty)
 
-        # 7. 跑 Agent
-        user = await self.session.get(User, user_id) if user_id else None
-        agent = Agent(self.session, conv.id, user=user)
+        # 7. 跑 Agent(工具检索同样受 ACL 约束:ToolContext 带上 kb_scope)
+        agent = Agent(self.session, conv.id, user=user, kb_scope=kb_scope)
         reply_parts: list[str] = []
 
         async for ev in agent.run(messages):
@@ -265,6 +270,9 @@ class ChatService:
                 "回答含超界引用,落库副本已净化(会话 %s,资料 %s 条)",
                 conv.id, n_refs,
             )
+
+        # Trace(Wave3):回答侧留痕 —— 引用数 vs 资料数,归因与抽查入口
+        trace_answer(conv.id, cleaned_reply, n_refs)
 
         # 10. 把会话最新状态回传,前端据此切换 UI(显示"等待人工"/"人工接管")
         await self.session.refresh(conv)
@@ -340,7 +348,9 @@ class ChatService:
 
         return messages
 
-    async def _build_system_prompt(self, question: str) -> tuple[str, bool, int]:
+    async def _build_system_prompt(
+        self, question: str, kb_scope: list[int] | None = None, *, conversation_id: int | None = None, rewritten: bool = False
+    ) -> tuple[str, bool, int]:
         """带知识库检索的系统提示词。返回 (提示词, 本轮检索是否为空)。
 
         检索失败不致命:降级为不带资料的基础提示词,聊天仍可用
@@ -354,9 +364,14 @@ class ChatService:
 
         返回值带资料条数 n_refs:Citation 验证需要知道合法引用编号
         上限(模型只该引用 [1..n],后端据此剥除编造的编号)。
+
+        conversation_id/rewritten 只用于 trace 留痕(失败归因),
+        不参与检索逻辑本身。
         """
         try:
-            chunks = await retrieve(self.session, question, top_k=RETRIEVAL_TOP_K)
+            chunks = await retrieve(
+                self.session, question, kb_ids=kb_scope, top_k=RETRIEVAL_TOP_K
+            )
         except Exception:
             logger.exception("知识库检索失败,本轮降级为无资料回答")
             return get_system_prompt(), True, 0
@@ -370,6 +385,11 @@ class ChatService:
                     len(chunks),
                     question[:40],
                 )
+            if conversation_id is not None:
+                trace_retrieval(
+                    conversation_id, question, rewritten,
+                    retrieved=len(chunks), relevant=0, expanded=0,
+                )
             return get_system_prompt(), True, 0
 
         # Parent Expansion(Wave2):命中子块展开为父块(小节级完整语境),
@@ -377,6 +397,11 @@ class ChatService:
         expanded = await expand_to_parents(self.session, relevant)
         context = build_context_block(expanded, MAX_CONTEXT_CHARS)
         n_refs = len(expanded)
+        if conversation_id is not None:
+            trace_retrieval(
+                conversation_id, question, rewritten,
+                retrieved=len(chunks), relevant=len(relevant), expanded=n_refs,
+            )
         logger.info(
             "知识库命中 %s 块(相关 %s,展开后 %s),注入上下文 %s 字",
             len(chunks),

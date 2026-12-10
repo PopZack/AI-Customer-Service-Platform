@@ -69,10 +69,16 @@ class Agent:
         conversation_id: int,
         user: User | None = None,
         max_steps: int = MAX_STEPS,
+        kb_scope: list[int] | None = None,
     ):
         self.session = session
         self.conversation_id = conversation_id
-        self.ctx = ToolContext(session=session, conversation_id=conversation_id, user=user)
+        self.ctx = ToolContext(
+            session=session,
+            conversation_id=conversation_id,
+            user=user,
+            kb_scope=kb_scope,
+        )
         self.max_steps = max_steps
 
         # ── 执行结果汇总(供 ChatService 决定后续动作)──

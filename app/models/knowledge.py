@@ -5,6 +5,7 @@ from typing import ClassVar
 from pgvector.sqlalchemy import Vector
 from sqlalchemy import (
     BigInteger,
+    Boolean,
     DateTime,
     ForeignKey,
     Integer,
@@ -53,6 +54,21 @@ class DocumentStatus:
     }
 
 
+class KBVisibility:
+    """知识库可见性(Wave3 权限过滤)。
+
+    - PUBLIC:全员可见可检索(默认 —— 存量数据与旧行为兼容)
+    - PRIVATE:仅创建者与客服(agent 角色)可检索。
+      检索层按此过滤:未授权 KB 的内容**不进入模型上下文**
+      (蓝图红线:权限过滤不能等到 LLM 生成之后)。
+    """
+
+    PUBLIC = 0
+    PRIVATE = 1
+
+    TEXT: ClassVar[dict[int, str]] = {0: "公开", 1: "私有"}
+
+
 # ── 知识库 ──────────────────────────────────────────────
 class KnowledgeBase(Base, BigIntPKMixin):
     """知识库。"""
@@ -66,6 +82,13 @@ class KnowledgeBase(Base, BigIntPKMixin):
     description: Mapped[str | None] = mapped_column(Text, nullable=True, comment="描述")
     embedding_model: Mapped[str | None] = mapped_column(String(100), nullable=True, comment="嵌入模型")
     status: Mapped[int] = mapped_column(SmallInteger, default=1, nullable=False, comment="状态")
+    #: 可见性:0 公开(默认) 1 私有(仅创建者与客服)—— 检索层按此过滤
+    visibility: Mapped[int] = mapped_column(
+        SmallInteger,
+        default=KBVisibility.PUBLIC,
+        nullable=False,
+        comment="可见性:0公开 1私有(检索层过滤)",
+    )
     created_by: Mapped[int | None] = mapped_column(
         BigInteger, ForeignKey("user.id", ondelete="SET NULL"), nullable=True, comment="创建人"
     )
@@ -77,7 +100,15 @@ class KnowledgeBase(Base, BigIntPKMixin):
 
 # ── 文档 ────────────────────────────────────────────────
 class Document(Base, BigIntPKMixin):
-    """文档。"""
+    """文档。
+
+    Wave3 版本语义:同 KB 同文件名的重复上传 = 新版本。
+    - content_hash:文件内容 SHA-256,上传时算好 —— 内容没变则
+      幂等(直接返回旧文档,不重做索引);"增量"指未变化的文档零成本。
+    - is_current:当前生效版本;旧版本置 False(块保留供追溯,
+      检索层只查 is_current 的文档 —— 旧政策不再进入上下文,
+      这正是蓝图「Document Version:避免使用旧政策」的落地)。
+    """
 
     __tablename__ = "document"
 
@@ -91,6 +122,14 @@ class Document(Base, BigIntPKMixin):
     status: Mapped[int] = mapped_column(SmallInteger, default=0, nullable=False, comment="状态:0上传中 1解析中 2切块中 3向量化 4完成 5失败")
     error_reason: Mapped[str | None] = mapped_column(
         Text, nullable=True, comment="处理失败原因(status=5 时填写)"
+    )
+    #: 文件内容 SHA-256(上传时计算):同内容幂等,不重复索引
+    content_hash: Mapped[str | None] = mapped_column(
+        String(64), nullable=True, comment="内容 SHA-256(版本判重)"
+    )
+    #: 是否当前版本(False = 已被新版本替代,块保留供追溯但不再被检索)
+    is_current: Mapped[bool] = mapped_column(
+        Boolean, default=True, nullable=False, comment="是否当前版本"
     )
     upload_user: Mapped[int | None] = mapped_column(
         BigInteger, ForeignKey("user.id", ondelete="SET NULL"), nullable=True, comment="上传人"

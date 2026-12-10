@@ -137,7 +137,7 @@ async def _keyword_search(
                COALESCE(avg(char_length(dc.content)), 1.0) AS avg_len
         FROM document_chunk dc
         JOIN document d ON d.id = dc.document_id
-        WHERE d.status = 4 {kb_filter}
+        WHERE d.status = 4 AND d.is_current {kb_filter}
     """
     stats = (await session.execute(text(stats_sql), kb_params)).fetchone()
     total_chunks = max(stats.total_chunks, 1)
@@ -151,7 +151,7 @@ async def _keyword_search(
         SELECT t.idx, count(dc.id) AS df
         FROM (VALUES {values_rows}) AS t(idx, pat)
         LEFT JOIN document_chunk dc ON dc.content ILIKE t.pat
-        JOIN document d ON d.id = dc.document_id AND d.status = 4 {kb_filter}
+        JOIN document d ON d.id = dc.document_id AND d.status = 4 AND d.is_current {kb_filter}
         GROUP BY t.idx
     """
     df_params = {f"p{i}": f"%{t}%" for i, t in enumerate(terms)}
@@ -179,7 +179,7 @@ async def _keyword_search(
                ({" + ".join(score_expr)}) AS matched
         FROM document_chunk dc
         JOIN document d ON d.id = dc.document_id
-        WHERE d.status = 4
+        WHERE d.status = 4 AND d.is_current
           AND EXISTS (SELECT 1 FROM document_chunk c2 WHERE c2.parent_id = dc.id) = FALSE
           AND ({" OR ".join(conditions)})
           {kb_filter}

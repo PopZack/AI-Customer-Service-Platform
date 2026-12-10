@@ -176,8 +176,7 @@ async def test_工具轮数达到上限时强制收尾(client: AsyncClient, auth
 
 
 async def test_模型转人工会改会话状态并自动建单(
-    client: AsyncClient, auth_headers: dict, patch_llm
-):
+    client: AsyncClient, auth_headers: dict, patch_llm, agent_headers: dict):
     conv_id = await create_conversation(client, auth_headers)
     patch_llm(
         [
@@ -208,7 +207,8 @@ async def test_模型转人工会改会话状态并自动建单(
     assert conv["status_text"] == "等待人工"
 
     # 工单也真的建了
-    ticket = (await client.get(f"/api/v1/tickets/{ticket_id}", headers=auth_headers)).json()["data"]
+    # 工单查询走客服视角(Wave3:工单台仅 agent 可访问)
+    ticket = (await client.get(f"/api/v1/tickets/{ticket_id}", headers=agent_headers)).json()["data"]
     assert ticket["conversation_id"] == conv_id
     assert ticket["status"] == 0
 

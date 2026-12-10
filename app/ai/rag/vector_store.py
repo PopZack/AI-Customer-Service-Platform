@@ -84,7 +84,7 @@ class PgVectorStore(VectorStore):
             FROM document_chunk dc
             JOIN document d ON d.id = dc.document_id
             WHERE dc.embedding IS NOT NULL
-              AND d.status = 4
+              AND d.status = 4 AND d.is_current
               {kb_filter}
             ORDER BY distance ASC
             LIMIT :top_k

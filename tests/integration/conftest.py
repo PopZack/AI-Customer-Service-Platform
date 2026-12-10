@@ -85,6 +85,17 @@ async def _infra(_prepare_test_database):
 
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
+        # 播种角色(与迁移 d5e6f7a8b9c0 同款,幂等):测试库用 create_all
+        # 建表不走迁移链,角色数据必须显式补 —— 否则 ACL 夹具与注册
+        # 默认角色全部失效
+        await conn.execute(
+            text(
+                "INSERT INTO role (name, code, description) "
+                "VALUES ('客户', 'customer', '普通用户:注册默认角色'),"
+                "('客服', 'agent', '可检索私有知识库、访问工单台') "
+                "ON CONFLICT (code) DO NOTHING"
+            )
+        )
 
     await init_db()
     await init_redis()
@@ -107,15 +118,27 @@ async def _infra(_prepare_test_database):
 
 @pytest_asyncio.fixture(autouse=True)
 async def _truncate_tables(_infra):
-    """每个测试后清空所有表与相关 Redis 状态，保证用例之间互不影响。"""
+    """每个测试后清空业务表与相关 Redis 状态，保证用例之间互不影响。
+
+    角色表(role)是种子数据不是业务数据,不参与 TRUNCATE —— 角色由
+    _infra 夹具幂等播种一次,清掉它会让后续用例的 ACL 夹具全部失败。
+    """
     yield
 
     from app.infrastructure.database.session import engine
     from app.infrastructure.redis import get_redis
 
-    names = ", ".join(f'"{t.name}"' for t in Base.metadata.sorted_tables)
+    #: 种子表:迁移/夹具播种的基础数据,测试间不清理
+    SEED_TABLES = {"role"}
+
+    names = ", ".join(
+        f'"{t.name}"' for t in Base.metadata.sorted_tables if t.name not in SEED_TABLES
+    )
     async with engine.begin() as conn:
         await conn.execute(text(f"TRUNCATE {names} RESTART IDENTITY CASCADE"))
+        # user_role 是业务表要清,但 TRUNCATE 会级联清掉 role 的引用计数
+        # —— user_role 独立 TRUNCATE 即可,role 行本身保留
+        await conn.execute(text("TRUNCATE user_role RESTART IDENTITY CASCADE"))
 
     # ⚠️ 必须一起清 Redis：隐式转人工的计数 key 是 `chat:empty_retrieval:{会话ID}`，
     # 而 TRUNCATE ... RESTART IDENTITY 会让下一条用例复用同样的会话 ID，

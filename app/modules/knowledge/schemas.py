@@ -11,6 +11,8 @@ class KnowledgeBaseCreateRequest(BaseModel):
 
     name: str = Field(..., min_length=1, max_length=100, description="知识库名称")
     description: str | None = Field(None, description="描述")
+    #: 可见性:0 公开(默认) 1 私有(仅创建者与客服可检索)
+    visibility: int = Field(0, ge=0, le=1, description="可见性:0公开 1私有")
 
 
 class KnowledgeBaseResponse(BaseModel):
@@ -21,6 +23,7 @@ class KnowledgeBaseResponse(BaseModel):
     description: str | None = None
     embedding_model: str | None = None
     status: int
+    visibility: int = 0
     created_at: datetime
 
     # Pydantic V2 写法。V1 的 class Config 已弃用,V3 会失效。

@@ -104,3 +104,36 @@ async def auth_headers(client: AsyncClient) -> dict[str, str]:
     )
     assert r.status_code == 200, r.text
     return {"Authorization": f"Bearer {r.json()['data']['access_token']}"}
+
+
+@pytest_asyncio.fixture
+async def agent_headers(client: AsyncClient, db_session) -> dict[str, str]:
+    """注册一个带 agent(客服)角色的用户,返回请求头。
+
+    工单台与私有知识库的访问门槛(Wave3)。角色绑定走 DB(注册接口
+    没有指定角色的入口 —— 授予资格本就该是管理动作,不是自助动作)。
+    """
+    import uuid
+
+    from sqlalchemy import select
+
+    from app.models.user_system import Role, User, user_role
+
+    username = f"agent{uuid.uuid4().hex[:10]}"
+    password = "test123456"
+
+    r = await client.post(
+        "/api/v1/auth/register", json={"username": username, "password": password}
+    )
+    assert r.status_code == 200, r.text
+
+    async with db_session as s:
+        user = (await s.execute(select(User).where(User.username == username))).scalars().first()
+        role = (await s.execute(select(Role).where(Role.code == "agent"))).scalars().first()
+        assert role is not None, "agent 角色未播种(迁移 d5e6f7a8b9c0 没跑?)"
+        await s.execute(user_role.insert().values(user_id=user.id, role_id=role.id))
+        await s.commit()
+
+    r = await client.post("/api/v1/auth/login", json={"username": username, "password": password})
+    assert r.status_code == 200, r.text
+    return {"Authorization": f"Bearer {r.json()['data']['access_token']}"}

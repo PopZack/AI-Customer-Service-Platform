@@ -50,9 +50,9 @@ async def create_knowledge_base(
 
 @router.get("", response_model=ResponseBase[KnowledgeBaseListResponse])
 async def list_knowledge_bases(db: DbSession, current_user: CurrentUser):
-    """知识库列表。"""
+    """知识库列表(按用户可见性过滤)。"""
     service = KnowledgeService(db)
-    items = await service.list_kbs()
+    items = await service.list_kbs(current_user)
     return success(KnowledgeBaseListResponse(items=items, total=len(items)))
 
 
@@ -67,16 +67,18 @@ async def upload_document(
     current_user: CurrentUser,
     file: Annotated[UploadFile, File(description="PDF / DOCX / MD / TXT")],
 ):
-    """上传文档并触发异步索引。
+    """上传文档并触发异步索引(带版本语义)。
 
     立即返回文档记录(status=0 上传中);处理进度通过文档详情接口轮询。
+    同名同内容的重复上传幂等返回旧文档,不重做索引(不触发任务)。
     """
     service = KnowledgeService(db)
-    doc = await service.upload_document(kb_id, file, current_user.id)
+    doc, created = await service.upload_document(kb_id, file, current_user)
 
-    # 响应返回后执行;任务内部自建 session(此时请求 session 已关闭)
-    # 唯一入队口(见 enqueue_document 文档字符串):换队列只改这一处实现
-    enqueue_document(background_tasks.add_task, doc.id)
+    if created:
+        # 响应返回后执行;任务内部自建 session(此时请求 session 已关闭)
+        # 唯一入队口(见 enqueue_document 文档字符串):换队列只改这一处实现
+        enqueue_document(background_tasks.add_task, doc.id)
     return success(doc)
 
 
@@ -84,7 +86,7 @@ async def upload_document(
 async def list_documents(kb_id: int, db: DbSession, current_user: CurrentUser):
     """知识库下的文档列表。"""
     service = KnowledgeService(db)
-    items = await service.list_documents(kb_id)
+    items = await service.list_documents(kb_id, current_user)
     return success(DocumentListResponse(items=items, total=len(items)))
 
 
@@ -97,7 +99,7 @@ async def get_document(
 ):
     """文档详情(含索引状态与失败原因)。"""
     service = KnowledgeService(db)
-    return success(await service.get_document(kb_id, document_id))
+    return success(await service.get_document(kb_id, document_id, current_user))
 
 
 @router.get(
@@ -109,7 +111,7 @@ async def list_document_chunks(
 ):
     """查看文档切块结果(调切块参数时很有用)。"""
     service = KnowledgeService(db)
-    items = await service.list_chunks(kb_id, document_id)
+    items = await service.list_chunks(kb_id, document_id, current_user)
     return success(ChunkListResponse(items=items, total=len(items)))
 
 
@@ -119,7 +121,7 @@ async def delete_document(
 ):
     """删除文档及其切块与向量。"""
     service = KnowledgeService(db)
-    await service.delete_document(kb_id, document_id)
+    await service.delete_document(kb_id, document_id, current_user)
     return success({"deleted": document_id})
 
 
@@ -132,5 +134,5 @@ async def search_knowledge_base(
 ):
     """直接跑混合检索看命中结果,不经过 LLM。调参与演示用。"""
     service = KnowledgeService(db)
-    hits = await service.search(req.query, kb_id, req.top_k)
+    hits = await service.search(req.query, kb_id, req.top_k, current_user)
     return success(SearchResponse(query=req.query, hits=hits, total=len(hits)))
