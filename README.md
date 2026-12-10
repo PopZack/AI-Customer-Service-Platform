@@ -654,7 +654,7 @@ AI-Customer-Service-Platform/
 
 ## 🗺️ 开发进度
 
-完整 22 阶段，设计文档见 [design_docs/](./design_docs/)。
+完整 22 阶段 + RAG 深化三波，设计文档见 [design_docs/](./design_docs/)（1-8 为开工前设计，9 为落地后架构总览）。
 
 | # | 阶段 | V 版本 | 状态 |
 |---|---|---|---|
@@ -701,6 +701,7 @@ AI-Customer-Service-Platform/
 | [6-系统架构](./design_docs/6-企业AI客服平台-系统架构设计-V1.0.md) | 架构决策 + 分层 |
 | [7-API 设计](./design_docs/7-企业AI客服平台-API接口设计-V1.0.md) | 接口规范 |
 | [8-工程结构](./design_docs/8-企业AI客服平台-项目工程结构设计-V1.0.md) | 目录 + 文件职责 |
+| [9-当前架构总览](./design_docs/9-企业级RAG-当前架构总览-V1.0.md) | **落地后**的真实架构：全景图 / 在线与离线链路 / 检索分层 / 决策表 / 权限防线 |
 
 ---
 
