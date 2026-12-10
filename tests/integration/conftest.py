@@ -76,6 +76,7 @@ async def _infra(_prepare_test_database):
     mock 掉 embedding 会让 RAG 测试退化成"永远命中"的假测试。
     LLM 则在具体用例里用假客户端替换（见 test_chat_sse.py）。
     """
+    from app.ai.rag.reranker import close_reranker, init_reranker
     from app.infrastructure.database import close_db, init_db
     from app.infrastructure.database.session import engine
     from app.infrastructure.embedding import close_embedding, init_embedding
@@ -90,9 +91,13 @@ async def _infra(_prepare_test_database):
     await init_llm()
     if not await init_embedding():
         pytest.skip("embedding 模型不可用，跳过需要检索的集成测试")
+    # 精排模型与 embedding 同为真实加载（检索链路的一部分）。
+    # 加载失败不跳过：生产语义就是"降级为 RRF 排序继续跑"，测试要覆盖该语义。
+    await init_reranker()
 
     yield
 
+    await close_reranker()
     await close_embedding()
     await close_llm()
     await close_redis()

@@ -106,7 +106,9 @@ async def cleanup(kb_id: int, doc_id: int) -> None:
     from app.models.knowledge import DocumentChunk
 
     async with async_session_factory() as s:
-        await s.execute(sa_delete(DocumentChunk).where(DocumentChunk.document_id == doc_id))
+        await s.execute(
+            sa_delete(DocumentChunk).where(DocumentChunk.document_id == doc_id)
+        )
         await s.execute(sa_delete(Document).where(Document.id == doc_id))
         await s.execute(sa_delete(KnowledgeBase).where(KnowledgeBase.id == kb_id))
         await s.commit()
@@ -122,7 +124,14 @@ async def judge_faithfulness(context: str, question: str, answer: str) -> str:
     for attempt, budget in enumerate((512, 512, 2048)):
         try:
             verdict = await chat_non_stream(
-                [{"role": "user", "content": JUDGE_PROMPT.format(context=context, question=question, answer=answer)}],
+                [
+                    {
+                        "role": "user",
+                        "content": JUDGE_PROMPT.format(
+                            context=context, question=question, answer=answer
+                        ),
+                    }
+                ],
                 temperature=0.0,
                 # 8 会输出空串:Agent Plan 的模型在正文前有 token 开销,实测 64 起才有内容。
                 # 偶发连续空输出(512 也空),加大到 2048 通常能出内容 —— 疑似推理型输出吞掉了预算。
@@ -151,6 +160,10 @@ async def run(k: int, do_faithfulness: bool) -> None:
 
     print("=== 初始化(语料索引 + 模型加载)===")
     await init_embedding()
+    # 精排是检索链路的一部分,必须同样初始化(评测口径要与生产一致)
+    from app.ai.rag.reranker import init_reranker
+
+    await init_reranker()
     await init_llm()
     kb_id, doc_id = await setup_corpus(corpus)
     print(f"临时知识库 #{kb_id} 就绪\n")
@@ -201,10 +214,22 @@ async def run(k: int, do_faithfulness: bool) -> None:
                 if c["must_mention"]:
                     # 去掉所有空白再比对:模型写"1个工作日"还是"1 个工作日"是排版差异,不是语义差异
                     flat = "".join(answer.split())
-                    row["keywords_ok"] = all("".join(m.split()) in flat for m in c["must_mention"])
+                    row["keywords_ok"] = all(
+                        "".join(m.split()) in flat for m in c["must_mention"]
+                    )
                 if expect is None:
                     # 拒答题:期望"不知道/无法/转人工"类表态,且没有编造小节内容
-                    refused = any(w in answer for w in ("不知道", "无法", "没有找到", "暂未", "转人工", "人工客服"))
+                    refused = any(
+                        w in answer
+                        for w in (
+                            "不知道",
+                            "无法",
+                            "没有找到",
+                            "暂未",
+                            "转人工",
+                            "人工客服",
+                        )
+                    )
                     row["faith"] = "合格" if refused else "未拒答"
                 else:
                     row["faith"] = await judge_faithfulness(context, question, answer)
@@ -221,7 +246,9 @@ async def run(k: int, do_faithfulness: bool) -> None:
     neg = [r for r in rows if r["expect"] == "(应拒答)"]
 
     print(f"\n{'=' * 78}\n评测结果(k={k}, 共 {len(rows)} 条)\n{'=' * 78}")
-    print(f"{'ID':>3} {'Recall@1':^9} {'Recall@k':^9} {'要点粗检':^8} {'faithfulness':^12}  问题")
+    print(
+        f"{'ID':>3} {'Recall@1':^9} {'Recall@k':^9} {'要点粗检':^8} {'faithfulness':^12}  问题"
+    )
     for r in rows:
         kw = {True: "✓", False: "✗", None: "-"}[r["keywords_ok"]]
         faith = r["faith"] or "-"
@@ -231,19 +258,25 @@ async def run(k: int, do_faithfulness: bool) -> None:
         )
 
     print("\n── 汇总 ──")
-    print(f"Recall@1        {sum(r['recall1'] for r in kn)}/{len(kn)} = {sum(r['recall1'] for r in kn)/len(kn):.0%}")
-    print(f"Recall@{k}        {sum(r['recallk'] for r in kn)}/{len(kn)} = {sum(r['recallk'] for r in kn)/len(kn):.0%}")
+    print(
+        f"Recall@1        {sum(r['recall1'] for r in kn)}/{len(kn)} = {sum(r['recall1'] for r in kn) / len(kn):.0%}"
+    )
+    print(
+        f"Recall@{k}        {sum(r['recallk'] for r in kn)}/{len(kn)} = {sum(r['recallk'] for r in kn) / len(kn):.0%}"
+    )
     kw_rows = [r for r in kn if r["keywords_ok"] is not None]
     if kw_rows:
         n_ok = sum(r["keywords_ok"] for r in kw_rows)
-        print(f"要点覆盖(粗检)  {n_ok}/{len(kw_rows)}   ← 连续子串匹配,改写会误报,漏的看人工复核区")
+        print(
+            f"要点覆盖(粗检)  {n_ok}/{len(kw_rows)}   ← 连续子串匹配,改写会误报,漏的看人工复核区"
+        )
     if neg and all(r["faith"] for r in neg):
         refused = sum(1 for r in neg if r["faith"] == "合格")
         print(f"拒答正确率      {refused}/{len(neg)}")
     faith_rows = [r for r in rows if r["faith"] in ("合格", "编造", "未拒答")]
     if faith_rows:
         ok = sum(1 for r in faith_rows if r["faith"] == "合格")
-        print(f"faithfulness    {ok}/{len(faith_rows)} = {ok/len(faith_rows):.0%}")
+        print(f"faithfulness    {ok}/{len(faith_rows)} = {ok / len(faith_rows):.0%}")
 
     # 人工复核区:要点未命中 / 被判编造的回答原文
     review = [r for r in rows if r["keywords_ok"] is False or r["faith"] == "编造"]
@@ -259,6 +292,8 @@ async def run(k: int, do_faithfulness: bool) -> None:
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--k", type=int, default=3, help="Recall@k 的 k")
-    parser.add_argument("--skip-faithfulness", action="store_true", help="只测检索,不生成回答")
+    parser.add_argument(
+        "--skip-faithfulness", action="store_true", help="只测检索,不生成回答"
+    )
     args = parser.parse_args()
     asyncio.run(run(k=args.k, do_faithfulness=not args.skip_faithfulness))

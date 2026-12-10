@@ -8,6 +8,7 @@
 把查询切成 bigram,统计块内容命中的 bigram 数作为得分。对客服场景的
 短查询(3~15 字)足够鲁棒,且能被 pg_trgm GIN 索引加速。
 """
+
 import logging
 import re
 from dataclasses import dataclass
@@ -16,7 +17,12 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.ai.rag.cache import get_cached, set_cached
-from app.ai.rag.config import RETRIEVAL_CANDIDATES, RETRIEVAL_TOP_K, RRF_K
+from app.ai.rag.config import (
+    RERANK_CANDIDATES,
+    RETRIEVAL_CANDIDATES,
+    RETRIEVAL_TOP_K,
+    RRF_K,
+)
 from app.ai.rag.vector_store import vector_store
 from app.infrastructure.embedding import embed_query
 
@@ -91,11 +97,11 @@ async def _keyword_search(
                dc.document_id AS document_id,
                d.file_name AS file_name,
                d.kb_id AS kb_id,
-               ({' + '.join(score_expr)}) AS matched
+               ({" + ".join(score_expr)}) AS matched
         FROM document_chunk dc
         JOIN document d ON d.id = dc.document_id
         WHERE d.status = 4
-          AND ({' OR '.join(conditions)})
+          AND ({" OR ".join(conditions)})
           {kb_filter}
         ORDER BY matched DESC, dc.id ASC
         LIMIT :top_k
@@ -119,13 +125,21 @@ async def retrieve(
     kb_ids: list[int] | None = None,
     top_k: int = RETRIEVAL_TOP_K,
 ) -> list[RetrievedChunk]:
-    """混合检索主入口:向量 + 关键词 → RRF → top_k。
+    """混合检索主入口:向量 + 关键词 → RRF → **精排** → top_k。
+
+    链路对齐蓝图「在线 RAG 服务」:两路召回 → RRF 融合(粗排)→
+    Cross-Encoder 精排(在线第 7 步)→ 权限/预算裁剪(上层)。
+
+    精排刻意放在**缓存写入之前**:缓存的是最终排序结果,精排若放在
+    缓存命中之后,同一查询第一次(未命中,精排)和第二次(命中,直出)
+    会给出不同排序 —— 缓存语义就不一致了。
 
     外层套了 Redis 结果缓存(Phase 20):相同查询直接回上次结果,
-    跳过 embedding 推理与双路 SQL。只缓存非空结果,Redis 不可用时
+    跳过 embedding 推理、双路 SQL 与精排。只缓存非空结果,Redis 不可用时
     退化为直查 —— 缓存是提速,不是正确性前提。
 
     任何一路失败(如 embedding 模型未加载)不致命:降级为另一路的结果。
+    精排模型不可用同样降级:退回 RRF 排序(见 reranker 模块)。
     两路都空则返回空列表(调用方据此走"无知识"分支)。
     """
     cached = await get_cached(query, kb_ids, top_k)
@@ -144,14 +158,39 @@ async def _retrieve_uncached(
     kb_ids: list[int] | None,
     top_k: int,
 ) -> list[RetrievedChunk]:
-    """真正的混合检索(无缓存版)。"""
+    """真正的混合检索(无缓存版):两路召回 → RRF 粗排 → Cross-Encoder 精排。"""
+    results = await _retrieve_rrf(session, query, kb_ids, top_k)
+
+    # 精排:模型不可用时内部降级为原序返回(不抛异常)
+    if results:
+        from app.ai.rag.reranker import (
+            rerank,  # 局部导入:retriever 与 reranker 互相引用,顶层会循环
+        )
+
+        results = await rerank(query, results, top_k=top_k)
+    return results
+
+
+async def _retrieve_rrf(
+    session: AsyncSession,
+    query: str,
+    kb_ids: list[int] | None,
+    top_k: int,
+) -> list[RetrievedChunk]:
+    """两路召回 + RRF 融合(无缓存、无精排版)。
+
+    拆出这一层:精排的候选集需要比 top_k 宽(RERANK_CANDIDATES),
+    RRF 的截取数由精排参数决定,不该散落在两处。
+    """
     details: dict[int, dict] = {}
     rankings: list[list[int]] = []
 
     # ── 向量路 ──
     try:
         qvec = await embed_query(query)
-        vec_rows = await vector_store.search(session, qvec, RETRIEVAL_CANDIDATES, kb_ids)
+        vec_rows = await vector_store.search(
+            session, qvec, RETRIEVAL_CANDIDATES, kb_ids
+        )
         if vec_rows:
             rankings.append([r["chunk_id"] for r in vec_rows])
             for r in vec_rows:
@@ -173,7 +212,10 @@ async def _retrieve_uncached(
         return []
 
     fused = _rrf_fuse(rankings)
-    top_ids = sorted(fused, key=lambda cid: fused[cid], reverse=True)[:top_k]
+    # 粗排截取数:精排候选要宽于 top_k(精排的作用就是在更宽的候选里重排),
+    # 精排不可用时 rerank 内部按 top_k 截取,多取的候选只是白算分,无害。
+    take = max(top_k, RERANK_CANDIDATES)
+    top_ids = sorted(fused, key=lambda cid: fused[cid], reverse=True)[:take]
 
     results: list[RetrievedChunk] = []
     for cid in top_ids:

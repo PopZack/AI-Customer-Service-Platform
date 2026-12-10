@@ -26,6 +26,7 @@ from app.ai.agent import (
 )
 from app.ai.prompt.system import build_rag_system_prompt, get_system_prompt
 from app.ai.rag.config import MAX_CONTEXT_CHARS, RETRIEVAL_TOP_K
+from app.ai.rag.reranker import is_relevant
 from app.ai.rag.retriever import build_context_block, retrieve
 from app.ai.tools import ToolContext, request_handoff
 from app.common import metrics
@@ -323,6 +324,12 @@ class ChatService:
 
         检索失败不致命:降级为不带资料的基础提示词,聊天仍可用
         (与 LLM 未配置时返回 503 的处理取舍不同 —— 检索是增强,不是前提)。
+
+        「为空」的判定包含精排相关性(Wave1):检索返回了 chunk 但
+        rerank 融合分显示都不相关(如库外问题)时,同样按空处理 ——
+        把不相关的资料拼进 prompt 只会诱导模型硬答,这正是拒答题
+        曾被「检索出 6 块 → 全拼进去」击穿的根因。精排不可用时
+        is_relevant 恒真(降级回纯 RRF 语义,不改变旧行为)。
         """
         try:
             chunks = await retrieve(self.session, question, top_k=RETRIEVAL_TOP_K)
@@ -330,11 +337,22 @@ class ChatService:
             logger.exception("知识库检索失败,本轮降级为无资料回答")
             return get_system_prompt(), True
 
-        if not chunks:
+        relevant = [c for c in chunks if is_relevant(c.rrf_score)]
+        if not relevant:
             # 这个信号会驱动隐式转人工(连续 N 次为空 → 转人工)
-            logger.info("知识库无命中: %s", question[:40])
+            if chunks:
+                logger.info(
+                    "知识库命中 %s 块但精排判定均不相关,按空处理: %s",
+                    len(chunks),
+                    question[:40],
+                )
             return get_system_prompt(), True
 
-        context = build_context_block(chunks, MAX_CONTEXT_CHARS)
-        logger.info("知识库命中 %s 块,注入上下文 %s 字", len(chunks), len(context))
+        context = build_context_block(relevant, MAX_CONTEXT_CHARS)
+        logger.info(
+            "知识库命中 %s 块(相关 %s),注入上下文 %s 字",
+            len(chunks),
+            len(relevant),
+            len(context),
+        )
         return build_rag_system_prompt(context), False

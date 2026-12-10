@@ -35,5 +35,16 @@ RETRIEVAL_CANDIDATES = 20  # 每路召回的候选数(RRF 融合前)
 RRF_K = 60  # RRF(Reciprocal Rank Fusion)平滑常数,论文默认值
 MAX_CONTEXT_CHARS = 4000  # 拼进 prompt 的检索内容总长度上限
 
+# ── 精排(Cross-Encoder Rerank,Wave1)───────────────────
+# 模型与 embedding 一样写死为常量:换模型不需要"配置灵活性",需要的是
+# 显式的一次代码变更(见本文件头部说明)。
+# v2-m3-int8:多语(含中文)、int8 量化、约 570MB、CPU 上 20 对 < 1s。
+RERANK_MODEL_NAME = "BAAI/bge-reranker-v2-m3-int8"
+#: 送入精排的候选数上限(从 RRF 结果头部截取)
+RERANK_CANDIDATES = 20
+#: 融合权重:rerank 归一化分与 RRF 归一化分的加权。
+#: 0.7 偏信精排(默认),RRF 只作"双路共识"的先验修正。
+RRF_RERANK_ALPHA = 0.7
+
 # ── 文件解析 ─────────────────────────────────────────────
 SUPPORTED_EXTENSIONS = {".pdf", ".docx", ".md", ".txt"}

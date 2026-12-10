@@ -20,6 +20,7 @@ from fastapi import FastAPI
 from fastapi.responses import RedirectResponse
 from fastapi.staticfiles import StaticFiles
 
+from app.ai.rag.reranker import close_reranker, init_reranker
 from app.api.router import api_router
 from app.common.exceptions.handler import register_exception_handlers
 from app.common.middleware.rate_limit import RateLimitMiddleware
@@ -52,6 +53,9 @@ async def lifespan(app: FastAPI):
     # 第 14 阶段:预热本地 embedding 模型(首次含模型下载;失败降级,不阻塞启动)
     if not await init_embedding():
         logger.warning("embedding 模型加载失败,知识库向量检索将不可用(关键词检索仍可工作)")
+    # Wave1:预热精排模型(首次含数百 MB 下载;失败降级为 RRF 排序,不阻塞启动)
+    if not await init_reranker():
+        logger.warning("rerank 模型加载失败,检索排序退回 RRF(召回不受影响)")
     # Phase 17 精简决策的补强:BackgroundTasks 随进程死亡,启动时恢复被打断的文档任务。
     # 恢复任务丢进事件循环即可 —— 没有用 BackgroundTasks 是因为这里已不在请求作用域内。
     stuck_ids = await recover_stuck_document_ids()
@@ -61,6 +65,7 @@ async def lifespan(app: FastAPI):
         logger.warning("启动恢复:%s 个因重启而中断的文档索引任务已重新入队 %s", len(stuck_ids), stuck_ids)
     yield
     # 释放资源(先关应用层依赖,再关 DB)
+    await close_reranker()
     await close_embedding()
     await close_llm()
     await close_redis()

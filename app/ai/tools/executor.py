@@ -8,6 +8,7 @@
 
 与 RAG 的关系:`search_knowledge` 直接复用 M1 的 retriever,不重造检索。
 """
+
 import json
 import logging
 from dataclasses import dataclass
@@ -17,6 +18,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.ai.rag.config import RETRIEVAL_TOP_K
+from app.ai.rag.reranker import is_relevant
 from app.ai.rag.retriever import retrieve
 from app.ai.tools.definitions import (
     CREATE_TICKET,
@@ -56,7 +58,9 @@ class ToolResult:
     ticket_created: int | None = None
 
 
-async def execute_tool(name: str, arguments: dict[str, Any], ctx: ToolContext) -> ToolResult:
+async def execute_tool(
+    name: str, arguments: dict[str, Any], ctx: ToolContext
+) -> ToolResult:
     """按名字分派执行工具。未知工具/参数错误都返回 ok=False 的文本,不抛异常。"""
     metrics.inc("tool_calls_total", tool=name)
     try:
@@ -93,7 +97,15 @@ async def _search_knowledge(ctx: ToolContext, args: dict[str, Any]) -> ToolResul
     top_k = max(1, min(top_k, 20))
 
     chunks = await retrieve(ctx.session, query, top_k=top_k)
-    if not chunks:
+    # 精排相关性过滤与预注入同款:检到了但都不相关 = 按空处理,
+    # 让模型明确「没检索到」而不是拿着无关资料硬答。
+    relevant = [c for c in chunks if is_relevant(c.rrf_score)]
+    if not relevant:
+        logger.info(
+            "search_knowledge 命中 %s 块但均不相关,按空返回: %s",
+            len(chunks),
+            query[:40],
+        )
         return ToolResult(
             "知识库中没有检索到与该问题相关的内容。可以换一种说法再检索,"
             "或者告知用户当前知识库未覆盖此问题。",
@@ -101,7 +113,10 @@ async def _search_knowledge(ctx: ToolContext, args: dict[str, Any]) -> ToolResul
         )
 
     # 带上 chunk_id,便于日志与前端引用定位
-    blocks = [f"[{i}] (来源: {c.file_name}, chunk {c.chunk_id})\n{c.content}" for i, c in enumerate(chunks, 1)]
+    blocks = [
+        f"[{i}] (来源: {c.file_name}, chunk {c.chunk_id})\n{c.content}"
+        for i, c in enumerate(relevant, 1)
+    ]
     return ToolResult("\n\n".join(blocks))
 
 
@@ -151,13 +166,17 @@ async def _get_ticket(ctx: ToolContext, args: dict[str, Any]) -> ToolResult:
             return ToolResult("当前会话还没有关联的工单。")
 
     msgs = (
-        await ctx.session.execute(
-            select(TicketMessage)
-            .where(TicketMessage.ticket_id == ticket.id)
-            .order_by(TicketMessage.created_at.asc())
-            .limit(20)
+        (
+            await ctx.session.execute(
+                select(TicketMessage)
+                .where(TicketMessage.ticket_id == ticket.id)
+                .order_by(TicketMessage.created_at.asc())
+                .limit(20)
+            )
         )
-    ).scalars().all()
+        .scalars()
+        .all()
+    )
 
     lines = [
         f"工单 #{ticket.id}",
@@ -242,10 +261,16 @@ async def request_handoff(ctx: ToolContext, reason: str) -> ToolResult:
 
     # 没有工单就顺手建一个,保证转人工一定有责任凭证可追
     existing = (
-        await ctx.session.execute(
-            select(Ticket).where(Ticket.conversation_id == ctx.conversation_id).limit(1)
+        (
+            await ctx.session.execute(
+                select(Ticket)
+                .where(Ticket.conversation_id == ctx.conversation_id)
+                .limit(1)
+            )
         )
-    ).scalars().first()
+        .scalars()
+        .first()
+    )
     ticket_id = existing.id if existing else None
     if existing is None:
         ticket = Ticket(
@@ -258,7 +283,11 @@ async def request_handoff(ctx: ToolContext, reason: str) -> ToolResult:
         await ctx.session.flush()
         ticket_id = ticket.id
         ctx.session.add(
-            TicketMessage(ticket_id=ticket.id, sender_type="system", content=f"转人工原因:{reason}")
+            TicketMessage(
+                ticket_id=ticket.id,
+                sender_type="system",
+                content=f"转人工原因:{reason}",
+            )
         )
 
     await ctx.session.commit()
